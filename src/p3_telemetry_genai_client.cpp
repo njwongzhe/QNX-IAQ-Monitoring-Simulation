@@ -7,9 +7,13 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 
-// P3 waits for Process 2 to signal that a verified reading is ready, then fetches it.
-// It combines 10 readings into one JSON batch and sends it over UDP to the Windows
-// host at 10.0.2.2:9000 by default. At 50 ms per reading, 10 readings take about 500 ms.
+// ============================================================================
+// [DIAGRAM: Process 3 - telemetry_genai_client (P=10, SCHED_RR)]
+// Analytics, GenAI Offloader & Fault-Injection Client (Module 4).
+// Subscribes to Process 2, fetches verified records on MsgDeliverEvent(),
+// logs each round's sample (1/10..10/10), aggregates 10 samples (500 ms), and
+// transmits JSON over UDP to Windows Host (10.0.2.2:9000).
+// ============================================================================
 
 namespace {
 
@@ -31,8 +35,7 @@ struct DataAccumulator {
     std::uint8_t  fault_seen   = 0U;
     std::uint32_t sample_count = 0U;
 
-    // Add each measurement to its running total as a double so the batch can
-    // calculate a separate average for temperature, humidity and each pollutant.
+    // [DIAGRAM: Process 3 | Data Accumulation -> data += newData -> Increment sample_count]
     void add(const iaq::IaqSensorRecord& r) {
         sum_temp += static_cast<double>(r.temp_c);
         sum_hum  += static_cast<double>(r.humidity_pct);
@@ -40,17 +43,12 @@ struct DataAccumulator {
         sum_tvoc += static_cast<double>(r.tvoc_mg_m3);
         sum_pm25 += static_cast<double>(r.pm25_ug_m3);
         sum_pm10 += static_cast<double>(r.pm10_ug_m3);
-        // States 0, 1 and 2 mean normal, level-1 risk and critical risk. Keep the
-        // highest value so a later normal reading cannot hide an earlier risk.
         if (r.sensor_state > max_state) max_state = r.sensor_state;
-        // A nonzero sensor_fault means the sensor reported a fault. Set fault_seen
-        // to 1 and keep it set until reset so the batch remembers any earlier fault.
         if (r.sensor_fault != 0U)       fault_seen = 1U;
         sample_count++;
     }
 
-    // Calculate each mean as sum / n, where n is usually the 10 samples in the batch.
-    // If sample_count is zero, use 1 as the divisor to avoid division by zero.
+    // [DIAGRAM: Process 3 | Data Aggregation -> aggr_data /= 10]
     iaq::IaqAggregatedBatch aggregate(std::uint32_t batch_id) const {
         const double n = static_cast<double>(sample_count > 0U ? sample_count : 1U);
         iaq::IaqAggregatedBatch b {};
@@ -62,14 +60,12 @@ struct DataAccumulator {
         b.avg_tvoc     = sum_tvoc / n;
         b.avg_pm25     = sum_pm25 / n;
         b.avg_pm10     = sum_pm10 / n;
-        // If any reading reported a fault, publish state 2 (critical) for fail-safe
-        // handling. Otherwise, publish the highest state seen in this batch.
         b.max_state    = fault_seen ? 2U : max_state;
         b.sensor_fault = fault_seen;
         return b;
     }
 
-    // Clear the sums, count and status flags so the next batch starts fresh.
+    // [DIAGRAM: Process 3 | (1) Reset to 0 & (2) Clear Data]
     void reset_and_clear() {
         sum_temp = sum_hum = sum_co2 = sum_tvoc = sum_pm25 = sum_pm10 = 0.0;
         max_state    = 0U;
@@ -84,7 +80,6 @@ int g_pulse_coid = -1;
 
 void signal_handler(int /*sig*/) {
     g_running.store(false);
-    // Send a shutdown pulse to wake the main loop if it is blocked waiting.
     if (g_pulse_coid >= 0) {
         (void)MsgSendPulse(g_pulse_coid, iaq::kPrioTelemetryClient, iaq::kPulseCodeShutdown, 0);
     }
@@ -102,7 +97,6 @@ bool parse_args(int argc, char* argv[], P3Config& cfg) {
             return false;
         }
         if (arg == "--mode" && i + 1 < argc) {
-            // Read the next argument as the mode when the flag and value are separate.
             if (!iaq::parse_mode_string(argv[++i], cfg.mode)) {
                 std::printf("[P3-CLIENT] [ERROR] Invalid --mode value. Expected 'baseline' or 'resolution'.\n");
                 print_usage();
@@ -118,7 +112,6 @@ bool parse_args(int argc, char* argv[], P3Config& cfg) {
             cfg.host_ip = argv[++i];
         } else if (arg == "--port" && i + 1 < argc) {
             const long p = std::strtol(argv[++i], nullptr, 10);
-            // Accept a destination port only within the 16-bit port range, excluding 0.
             if (p > 0 && p <= 65535) {
                 cfg.host_port = static_cast<std::uint16_t>(p);
             }
@@ -169,10 +162,13 @@ void run_p3_security_fault_probes(int broker_coid) {
 
 } // namespace
 
+// ============================================================================
+// [DIAGRAM: Process 3 - telemetry_genai_client | main() Initialization & Loop]
+// ============================================================================
 int main(int argc, char* argv[]) {
     P3Config cfg;
 
-    // Read the run mode and optional UDP destination from the command line.
+    // [MAIN STEP 1 | DIAGRAM: Initialization] Parse CLI --mode, --host, --port, --inject-faults.
     if (!parse_args(argc, argv, cfg)) {
         return 1;
     }
@@ -180,13 +176,11 @@ int main(int argc, char* argv[]) {
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
 
-    // Request priority 10 with SCHED_RR (round-robin scheduling), which lets
-    // ready threads of equal priority take turns on the CPU.
+    // [MAIN STEP 2 | DIAGRAM: Process 3 (P=10, SCHED_RR)] Configure real-time scheduling.
     iaq::set_thread_rt_priority(pthread_self(), SCHED_RR, iaq::kPrioTelemetryClient,
                                 "p3_client", "[P3-CLIENT]");
 
-    // Open the broker's named inter-process communication (IPC) channel so P3
-    // can send requests to Process 2. A negative connection ID means the open failed.
+    // [MAIN STEP 3 | DIAGRAM: Process 3 | name_open()] Connect to "iaq_security_broker".
     const int broker_coid = name_open(iaq::kBrokerChannelName, 0);
     if (broker_coid < 0) {
         std::printf("[P3-CLIENT] [ERROR] name_open(\"%s\") failed: %s (Start p2_ipc_security_broker first!)\n",
@@ -194,7 +188,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // Open an IPv4 UDP socket so P3 can send each JSON batch as one datagram.
+    // [MAIN STEP 4 | DIAGRAM: Process 3 | socket() 10.0.2.2] Open UDP socket to Windows Host.
     const int udp_sock = socket(AF_INET, SOCK_DGRAM, 0);
     if (udp_sock < 0) {
         std::printf("[P3-CLIENT] [ERROR] socket(AF_INET, SOCK_DGRAM) failed: %s\n", std::strerror(errno));
@@ -203,8 +197,6 @@ int main(int argc, char* argv[]) {
     }
 
     struct sockaddr_in host_addr {};
-    // htons converts the port to network byte order, and inet_pton converts
-    // the written IPv4 address to the binary address used by the socket.
     host_addr.sin_family = AF_INET;
     host_addr.sin_port   = htons(cfg.host_port);
     if (inet_pton(AF_INET, cfg.host_ip.c_str(), &host_addr.sin_addr) != 1) {
@@ -214,8 +206,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // Create a local QNX channel and attach a connection to it so new-data and
-    // shutdown pulses can wake P3 while it waits.
+    // Create local pulse channel & register notification sigevent with QNX kernel.
     g_pulse_chid = ChannelCreate(0);
     g_pulse_coid = ConnectAttach(0, 0, g_pulse_chid, _NTO_SIDE_CHANNEL, 0);
 
@@ -227,7 +218,6 @@ int main(int argc, char* argv[]) {
     SIGEV_PULSE_INIT(&sub_msg.payload.subscribe.shutdown_event, g_pulse_coid,
                      iaq::kPrioTelemetryClient, iaq::kPulseCodeShutdown, 0);
 
-    // Register both events with the kernel so the broker can deliver the pulses.
     if (MsgRegisterEvent(&sub_msg.payload.subscribe.telemetry_event, broker_coid) != 0 ||
         MsgRegisterEvent(&sub_msg.payload.subscribe.shutdown_event, broker_coid) != 0) {
         std::printf("[P3-CLIENT] [ERROR] MsgRegisterEvent() failed: %s\n", std::strerror(errno));
@@ -238,8 +228,7 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    // Send the subscription to Process 2 so it can notify P3 through the registered
-    // pulse events. A negative MsgSend result means the request failed.
+    // [MAIN STEP 5 | DIAGRAM: Process 3 | MsgSend() Initialize Connection (MSG_TYPE_SUBSCRIBE)]
     if (MsgSend(broker_coid, &sub_msg, sizeof(sub_msg), nullptr, 0) < 0) {
         std::printf("[P3-CLIENT] [ERROR] Subscribe MsgSend() failed: %s\n", std::strerror(errno));
         ConnectDetach(g_pulse_coid);
@@ -264,8 +253,7 @@ int main(int argc, char* argv[]) {
         run_p3_security_fault_probes(broker_coid);
     }
 
-    // Keep one accumulator for the current batch and track batch timing across
-    // iterations. MsgReceivePulse waits for work without polling for new records.
+    // [MAIN STEP 6 | DIAGRAM: MsgReceivePulse() -> Fetch -> Data Accumulation -> Aggregation -> JSON/UDP Send]
     DataAccumulator acc;
     std::uint32_t batch_id        = 0U;
     std::uint32_t total_samples   = 0U;
@@ -285,12 +273,10 @@ int main(int argc, char* argv[]) {
             break;
         }
         if (pulse.code != iaq::kPulseCodeNewTelemetry) {
-            // Ignore unrelated pulses because they do not signal a new sample.
             continue;
         }
 
-        // The new-data pulse only signals readiness. Send a Fetch request with
-        // MsgSend so Process 2 can return the verified reading in newData.
+        // [DIAGRAM: (1) MsgSend() Request New Data (MSG_TYPE_FETCH) -> (2) MsgReply() Pass New Data]
         iaq::IaqIpcMessage fetch_msg {};
         fetch_msg.hdr.msg_type      = iaq::IaqMsgType::Fetch;
         fetch_msg.hdr.session_token = iaq::kValidSessionToken;
@@ -307,11 +293,11 @@ int main(int argc, char* argv[]) {
 
         const std::uint64_t t_proc_start = ClockCycles();
 
-        // Add the verified reading to this batch and increment the run-wide sample count.
+        // [DIAGRAM: (2) Pass New Data -> Data Accumulation]
         acc.add(newData);
         total_samples++;
 
-        // Show the latest reading and its position in the batch (1 through 10).
+        // Print THIS round's individual fetched sample and progress (1/10 .. 10/10), never totals.
         std::printf("[P3-CLIENT] Sample %2u/%u fetched (#%03u) | T=%.1fC H=%.1f%% CO2=%.0fppm TVOC=%.3f PM2.5=%.1f PM10=%.1f State=%u Fault=%u\n",
                     acc.sample_count, iaq::kBatchSize, newData.seq_num,
                     newData.temp_c, newData.humidity_pct, newData.co2_ppm,
@@ -320,28 +306,22 @@ int main(int argc, char* argv[]) {
                     static_cast<unsigned>(newData.sensor_fault));
         std::fflush(stdout);
 
-        // Once sample_count reaches kBatchSize (10), average the readings and encode
-        // the batch as JSON for one UDP send.
+        // [DIAGRAM: sample_count == 10 -> Data Aggregation (aggr_data /= 10) -> JSON/UDP Send]
         if (acc.sample_count == iaq::kBatchSize) {
             batch_id++;
             const iaq::IaqAggregatedBatch batch = acc.aggregate(batch_id);
             const std::string json_str          = iaq::format_batch_json(batch);
 
-            // The JSON now holds the finished batch, so clear the accumulator before
-            // collecting the next one.
+            // [DIAGRAM: (1) Reset to 0 & (2) Clear Data]
             acc.reset_and_clear();
 
             const ssize_t sent_bytes = sendto(
                 udp_sock, json_str.data(), json_str.size(), 0,
                 reinterpret_cast<const struct sockaddr*>(&host_addr), sizeof(host_addr));
 
-            // Subtract consecutive batch timestamps and divide by 1,000,000 to convert
-            // nanoseconds to milliseconds.
             const std::uint64_t now_ns    = iaq::monotonic_now_ns();
             const double interval_ms      = static_cast<double>(now_ns - last_batch_ns) / 1000000.0;
             last_batch_ns                 = now_ns;
-            // Convert elapsed CPU clock cycles to milliseconds and keep the largest
-            // observed time. The measured section includes the last sample and UDP send.
             const double wcet_ms          = iaq::cycles_to_ms(ClockCycles() - t_proc_start);
             if (wcet_ms > max_agg_wcet_ms) {
                 max_agg_wcet_ms = wcet_ms;
@@ -351,8 +331,6 @@ int main(int argc, char* argv[]) {
                 std::printf("[P3-CLIENT] [ERROR] sendto(%s:%u) failed: %s (Check VirtualBox NAT Adapter 1!)\n",
                             cfg.host_ip.c_str(), static_cast<unsigned>(cfg.host_port), std::strerror(errno));
             } else {
-                // In baseline mode, warn when a successful send follows a gap above 550 ms,
-                // which is 50 ms beyond the nominal 500 ms batch interval.
                 if (cfg.mode == iaq::RunMode::Baseline && interval_ms > 550.0) {
                     std::printf("[P3-CLIENT] [WARN] Batch #%u (10/10 aggregated) delayed -> Interval=%.1fms -> UDP %s:%u [SENT]\n",
                                 batch_id, interval_ms, cfg.host_ip.c_str(), static_cast<unsigned>(cfg.host_port));
@@ -371,8 +349,7 @@ int main(int argc, char* argv[]) {
         }
     }
 
-    // Print the run totals and highest measured batch-processing time, then
-    // release the pulse channel, UDP socket and broker connection.
+    // [MAIN STEP 7 | DIAGRAM: If Shut Down -> close(socket) & name_close()]
     std::printf("\n===================== PROCESS 3 CLIENT SUMMARY =====================\n");
     std::printf(" Batches Transmitted    : %u\n", batch_id);
     std::printf(" Samples Aggregated     : %u\n", total_samples);

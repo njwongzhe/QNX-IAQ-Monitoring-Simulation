@@ -12,8 +12,11 @@
 #include <chrono>
 #include <cstdlib>
 
-// The Windows dashboard uses Winsock2 to receive UDP batches from QNX Process 3.
-// Each JSON datagram summarizes 10 sensor readings. The default port is 9000.
+// ============================================================================
+// [DIAGRAM: Host OS (10.0.2.2) | Dashboard / GenAI Script]
+// Windows 10/11 C++17 Winsock2 UDP receiver listening on 0.0.0.0:9000 for
+// 10-sample aggregated JSON telemetry from QNX Process 3 via VirtualBox NAT.
+// ============================================================================
 
 namespace {
 
@@ -23,8 +26,6 @@ SOCKET g_listen_sock = INVALID_SOCKET;
 BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
     if (ctrl_type == CTRL_C_EVENT || ctrl_type == CTRL_CLOSE_EVENT ||
         ctrl_type == CTRL_BREAK_EVENT) {
-        // On a console shutdown event, clear the run flag and close the socket so
-        // a blocked recvfrom can return and the receive loop can stop.
         g_running.store(false);
         if (g_listen_sock != INVALID_SOCKET) {
             closesocket(g_listen_sock);
@@ -36,8 +37,6 @@ BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
 }
 
 bool extract_json_number(const std::string& json, const char* key, double& out_val) {
-    // Find the quoted key and colon in the sender's compact JSON format, then
-    // read the number after it. If strtod consumes no characters, parsing fails.
     const std::string pattern = std::string("\"") + key + "\":";
     const std::size_t pos     = json.find(pattern);
     if (pos == std::string::npos) {
@@ -50,8 +49,6 @@ bool extract_json_number(const std::string& json, const char* key, double& out_v
 }
 
 bool parse_batch_json(const std::string& json, iaq::IaqAggregatedBatch& b) {
-    // Require all fields from P3. Read numeric values as doubles first and
-    // convert identifiers, counts and flags to the batch struct's integer types.
     double v = 0.0;
     if (!extract_json_number(json, "batch_id", v))     return false;
     b.batch_id = static_cast<std::uint32_t>(v);
@@ -70,23 +67,19 @@ bool parse_batch_json(const std::string& json, iaq::IaqAggregatedBatch& b) {
     return true;
 }
 
-// Choose a fixed ventilation message from the batch status. The UN Sustainable
-// Development Goal labels refer to education (4), sustainable cities (11)
-// and climate action (13).
+// ============================================================================
+// [DIAGRAM: Host OS (10.0.2.2) | Dashboard / GenAI Script -> SDG Advisories]
+// Generates deterministic UN SDG 4 / SDG 11 / SDG 13 ventilation advisories.
+// ============================================================================
 void print_genai_sdg_advisory(const iaq::IaqAggregatedBatch& b) {
-    // A nonzero fault flag takes priority over the air-quality state because
-    // the dashboard should recommend fail-safe ventilation after a sensor fault.
     if (b.sensor_fault != 0U) {
         std::printf("            GenAI -> [FAIL-SAFE - SENSOR FAULT] Watchdog detected frozen sensor stream (SensorNotWorking). Override active: FULL dampers & HIGH exhaust until hardware check.\n");
     } else if (b.max_state == 0U) {
-        // State 0 means normal air quality, so the message recommends standby ventilation.
         std::printf("            GenAI -> [OPTIMAL - SDG 13] Indoor air quality nominal. Eco-standby ventilation active to save energy.\n");
     } else if (b.max_state == 1U) {
-        // State 1 means moderate risk, so the message recommends partial fresh air.
         std::printf("            GenAI -> [ADVISORY - SDG 4/11] Moderate IAQ elevation (CO2=%.0fppm, Temp=%.1fC). Maintain 50%% fresh-air dampers & LOW exhaust to preserve classroom focus.\n",
                     b.avg_co2, b.avg_temp);
     } else {
-        // State 2 (or any other unhandled value) takes the critical advisory path.
         std::printf("            GenAI -> [CRITICAL - SDG 4/11] Severe classroom air degradation (CO2=%.0fppm, TVOC=%.2fmg/m3). Maintain FULL fresh-air dampers & high exhaust until CO2 < 1000ppm.\n",
                     b.avg_co2, b.avg_tvoc);
     }
@@ -94,9 +87,11 @@ void print_genai_sdg_advisory(const iaq::IaqAggregatedBatch& b) {
 
 } // namespace
 
+// ============================================================================
+// [DIAGRAM: Host OS (10.0.2.2) | main() Winsock2 UDP Listener]
+// ============================================================================
 int main(int argc, char* argv[]) {
-    // Use port 9000 by default. A command-line port can override it if it fits
-    // the valid range of 1 to 65535.
+    // [MAIN STEP 1 | DIAGRAM: Host OS Initialization] Parse optional UDP port (default 9000).
     std::uint16_t port = iaq::kDefaultHostPort;
     if (argc >= 2) {
         const std::string arg(argv[1]);
@@ -114,15 +109,14 @@ int main(int argc, char* argv[]) {
 
     SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
 
-    // Initialize Winsock 2.2 before creating the listening socket.
+    // [MAIN STEP 2 | DIAGRAM: Host OS | Winsock2 WSAStartup]
     WSADATA wsa {};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
         std::printf("[HOST-DASH] [ERROR] WSAStartup() failed.\n");
         return 1;
     }
 
-    // Create an IPv4 UDP socket and bind it to 0.0.0.0 so it can receive datagrams
-    // on any local network interface at the chosen port.
+    // [MAIN STEP 3 | DIAGRAM: Host OS | Bind UDP 0.0.0.0:9000]
     g_listen_sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (g_listen_sock == INVALID_SOCKET) {
         std::printf("[HOST-DASH] [ERROR] socket() failed: %d\n", WSAGetLastError());
@@ -156,8 +150,7 @@ int main(int argc, char* argv[]) {
     std::printf("=================================================================\n");
     std::fflush(stdout);
 
-    // Track the previous packet's arrival with a steady clock so system clock
-    // adjustments cannot change the measured interval.
+    // [MAIN STEP 4 | DIAGRAM: Host OS | Dashboard / GenAI Script Receive Loop]
     bool has_prev_rx = false;
     auto prev_rx     = std::chrono::steady_clock::now();
     char rx_buf[1024];
@@ -165,8 +158,6 @@ int main(int argc, char* argv[]) {
     while (g_running.load()) {
         struct sockaddr_in src_addr {};
         int src_len = sizeof(src_addr);
-        // Leave one byte free for the string terminator before passing the data to
-        // the JSON reader.
         const int n = recvfrom(g_listen_sock, rx_buf, static_cast<int>(sizeof(rx_buf) - 1U), 0,
                                reinterpret_cast<struct sockaddr*>(&src_addr), &src_len);
         if (n <= 0) {
@@ -176,8 +167,6 @@ int main(int argc, char* argv[]) {
         rx_buf[n] = '\0';
 
         const auto now = std::chrono::steady_clock::now();
-        // Use the nominal 500 ms interval for the first arrival. After that,
-        // measure the elapsed time since the previous datagram in milliseconds.
         double interval_ms = 500.0;
         if (has_prev_rx) {
             interval_ms = std::chrono::duration<double, std::milli>(now - prev_rx).count();
@@ -193,8 +182,6 @@ int main(int argc, char* argv[]) {
             continue;
         }
 
-        // Warn about delays above 550 ms, giving the nominal 500 ms interval
-        // a margin of 50 ms.
         if (interval_ms > 550.0) {
             std::printf("[HOST-DASH] [WARN] Batch #%u (Interval: %.1f ms > 500ms budget) | MaxState=%u | Fault=%u\n",
                         batch.batch_id, interval_ms,
@@ -214,7 +201,7 @@ int main(int argc, char* argv[]) {
         std::fflush(stdout);
     }
 
-    // Close the UDP socket if it is still open and release Winsock resources.
+    // [MAIN STEP 5 | DIAGRAM: Host OS Shutdown -> closesocket() & WSACleanup()]
     std::printf("[HOST-DASH]   Shutting down -> closesocket() & WSACleanup() complete.\n");
     std::fflush(stdout);
 
