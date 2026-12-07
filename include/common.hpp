@@ -28,35 +28,46 @@
 
 namespace iaq {
 
-// Named QNX IPC channel and VirtualBox NAT host UDP bridge defaults.
-constexpr const char* kBrokerChannelName = "iaq_security_broker";
+// ============================================================================
+// [DIAGRAM: Shared Contract | Channel, Token & Real-Time Timing Constants]
+// Matches Report Table 1.4.1 (Ti, Ci, Di, Pi) and VirtualBox NAT Adapter 2.
+// ============================================================================
+constexpr const char*   kBrokerChannelName = "iaq_security_broker";
 constexpr std::uint32_t kValidSessionToken = 0x514E5838U; // "QNX8"
-constexpr const char* kDefaultHostIp = "10.0.2.2";
-constexpr std::uint16_t kDefaultHostPort = 9000U;
+constexpr const char*   kDefaultHostIp     = "10.0.2.2";
+constexpr std::uint16_t kDefaultHostPort   = 9000U;
 
 // Magic markers used in Process 1 Ring-Buffer to detect unsynchronized torn reads.
 constexpr std::uint32_t kRecordMagicValid = 0x5A415131U; // "ZAQ1"
-constexpr std::uint32_t kRecordMagicTorn  = 0xDEADBEEFU; // Torn-read marker in baseline CP1a
+constexpr std::uint32_t kRecordMagicTorn  = 0xDEADBEEFU; // Torn-write marker in Baseline CP1a
 
-// Real-time task timing parameters (Table 1.4.1).
-constexpr double kSensorPeriodMs       = 50.0;
-constexpr double kWatchdogPeriodMs     = 150.0;
-constexpr double kHardActuatorDeadMs   = 10.0;
-constexpr int    kPrioActuatorWatchdog = 40; // SCHED_FIFO
-constexpr int    kPrioCpuStress        = 35; // SCHED_FIFO (CP1b priority inversion slot)
-constexpr int    kPrioSensorNode       = 30; // SCHED_FIFO
-constexpr int    kPrioSecurityBroker   = 20; // SCHED_FIFO
-constexpr int    kPrioTelemetryClient  = 10; // SCHED_RR
-constexpr std::uint32_t kBatchSize     = 10U; // 10 samples * 50 ms = 500 ms window
+// Real-time task timing parameters (Report Table 1.4.1).
+constexpr double        kSensorPeriodMs        = 50.0;
+constexpr double        kSensorBudgetMs        = 8.0;
+constexpr double        kWatchdogPeriodMs      = 150.0;
+constexpr double        kActuatorBudgetMs      = 3.0;
+constexpr double        kHardActuatorDeadMs    = 10.0;
+constexpr double        kBrokerBudgetMs        = 10.0;
+constexpr double        kBrokerDeadMs          = 50.0;
+constexpr double        kClientPeriodMs        = 500.0;
+constexpr double        kClientBudgetMs        = 40.0;
+constexpr std::uint64_t kWatchdogStaleTimeoutNs = 300000000ULL; // 300 ms (2x Watchdog period)
 
+constexpr int           kPrioActuatorWatchdog  = 40; // SCHED_FIFO
+constexpr int           kPrioCpuStress         = 35; // SCHED_FIFO (CP1b priority inversion slot)
+constexpr int           kPrioSensorNode        = 30; // SCHED_FIFO
+constexpr int           kPrioSecurityBroker    = 20; // SCHED_FIFO
+constexpr int           kPrioTelemetryClient   = 10; // SCHED_RR
+constexpr std::uint32_t kBatchSize             = 10U; // 10 samples * 50 ms = 500 ms window
+
+// ============================================================================
+// [DIAGRAM: Process 2 - ipc_security_broker | Message Type & Mode Enums]
+// ============================================================================
 enum class RunMode : std::uint8_t {
     Resolution = 0U,
     Baseline   = 1U
 };
 
-// ============================================================================
-// [DIAGRAM: Process 2 - ipc_security_broker | Message Type]
-// ============================================================================
 enum class IaqMsgType : std::uint32_t {
     Subscribe = 1U, // MSG_TYPE_SUBSCRIBE
     Telemetry = 2U, // MSG_TYPE_TELEMETRY
@@ -65,7 +76,7 @@ enum class IaqMsgType : std::uint32_t {
 };
 
 // ============================================================================
-// [DIAGRAM: Process 1 - Simulated Sensors -> Ring-Buffer -> Process 2 -> Process 3]
+// [DIAGRAM: Process 1 -> Ring-Buffer -> Process 2 -> Process 3 | Data Payloads]
 // ============================================================================
 struct IaqSensorRecord {
     std::uint32_t magic;        // kRecordMagicValid when atomic; kRecordMagicTorn if torn
@@ -127,8 +138,9 @@ inline std::uint32_t compute_crc32(const void* data, std::size_t len) {
 
 // ============================================================================
 // [DIAGRAM: Process 1 - sensor_node | Threshold Evaluation (Appendix B.1 / Report B.2)]
-// Evaluates all 20 active CEP rules (Table IV, Report Appendix B.2) and returns
-// the highest severity state: 0 = NORMAL, 1 = LEVEL-1 RISK, 2 = CRITICAL RISK.
+// Evaluates all 20 active threshold rules from Table IV of Rosa-Bilbao et al. (2025)
+// / Report Appendix B.2; the remaining 2 SensorNotWorking liveness rules run in
+// watchdog_thread. Returns 0 = NORMAL, 1 = LEVEL-1 RISK, 2 = CRITICAL RISK.
 // ============================================================================
 inline std::uint8_t evaluate_iaq_cep_state(const IaqSensorRecord& r) {
     std::uint8_t state = 0U;
@@ -222,7 +234,9 @@ inline std::string format_batch_json(const IaqAggregatedBatch& b) {
 
 #ifdef __QNX__
 
-// QNX Pulse codes for timers, state-flip anomaly interrupts, and broker notifications.
+// ============================================================================
+// [DIAGRAM: Process 1 <-> Process 2 <-> Process 3 | QNX Pulses & IPC Message]
+// ============================================================================
 constexpr std::int8_t kPulseCodeTimerTick    = _PULSE_CODE_MINAVAIL + 0;
 constexpr std::int8_t kPulseCodeStateChange  = _PULSE_CODE_MINAVAIL + 1;
 constexpr std::int8_t kPulseCodeNewTelemetry = _PULSE_CODE_MINAVAIL + 2;
@@ -233,9 +247,6 @@ struct IaqSubscribePayload {
     struct sigevent shutdown_event;  // Delivered when Process 2 shuts down (kPulseCodeShutdown)
 };
 
-// ============================================================================
-// [DIAGRAM: Process 1 <-> Process 2 <-> Process 3 | Zero-Copy QNX IPC Message]
-// ============================================================================
 struct IaqIpcMessage {
     IaqMsgHeader hdr;
     union {
@@ -247,12 +258,34 @@ struct IaqIpcMessage {
 static_assert(std::is_trivially_copyable_v<IaqIpcMessage>,
               "IaqIpcMessage must be trivially copyable for QNX MsgSend.");
 
+// ============================================================================
+// [DIAGRAM: QNX Neutrino RTOS | Clocks, CPU Pinning, Scheduling & Trace Helpers]
+// ============================================================================
+
 // Returns CLOCK_MONOTONIC time in nanoseconds.
 inline std::uint64_t monotonic_now_ns() {
     struct timespec ts {};
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<std::uint64_t>(ts.tv_sec) * 1000000000ULL +
            static_cast<std::uint64_t>(ts.tv_nsec);
+}
+
+// Converts nanoseconds to POSIX struct timespec.
+inline struct timespec ns_to_timespec(std::uint64_t ns) {
+    struct timespec ts {};
+    ts.tv_sec  = static_cast<time_t>(ns / 1000000000ULL);
+    ts.tv_nsec = static_cast<long>(ns % 1000000000ULL);
+    return ts;
+}
+
+// Reads per-thread CPU execution time in milliseconds using pthread_getcpuclockid().
+inline double thread_cpu_ms(clockid_t cpu_clk) {
+    struct timespec ts {};
+    if (clock_gettime(cpu_clk, &ts) != 0) {
+        return 0.0;
+    }
+    return static_cast<double>(ts.tv_sec) * 1000.0 +
+           static_cast<double>(ts.tv_nsec) / 1000000.0;
 }
 
 // Converts ClockCycles() delta to milliseconds using QNX syspage frequency.
@@ -264,16 +297,36 @@ inline double cycles_to_ms(std::uint64_t delta_cycles) {
     return (static_cast<double>(delta_cycles) * 1000.0) / static_cast<double>(cps);
 }
 
-// Deterministic busy-wait using ClockCycles() to simulate bounded CPU execution.
+// Deterministic CPU-time busy-wait using per-thread CPU clock + 0.1 ms ClockCycles() slices
+// so preempted threads consume their full CPU execution budget without kernel-call flooding.
 inline void busy_wait_ms(double ms) {
     if (ms <= 0.0) {
         return;
     }
     const std::uint64_t cps = SYSPAGE_ENTRY(qtime)->cycles_per_sec;
+    if (cps == 0ULL) {
+        return;
+    }
+
+    clockid_t cpu_clk {};
+    if (pthread_getcpuclockid(pthread_self(), &cpu_clk) == 0) {
+        const double start_cpu_ms = thread_cpu_ms(cpu_clk);
+        const double slice_ms     = std::min(ms, 0.1);
+        const std::uint64_t slice_cycles =
+            static_cast<std::uint64_t>((slice_ms / 1000.0) * static_cast<double>(cps));
+        while ((thread_cpu_ms(cpu_clk) - start_cpu_ms) < ms) {
+            const std::uint64_t slice_target = ClockCycles() + slice_cycles;
+            while (ClockCycles() < slice_target) {
+                // Intentional spin to consume CPU cycles on the pinned core.
+            }
+        }
+        return;
+    }
+
     const std::uint64_t target =
         ClockCycles() + static_cast<std::uint64_t>((ms / 1000.0) * static_cast<double>(cps));
     while (ClockCycles() < target) {
-        // Intentional spin to consume CPU cycles on the pinned core.
+        // Fallback wall-clock spin if per-thread CPU clock is unavailable.
     }
 }
 
@@ -307,7 +360,13 @@ inline bool init_rt_mutex(pthread_mutex_t* mtx, bool prio_inherit) {
         return false;
     }
     const int protocol = prio_inherit ? PTHREAD_PRIO_INHERIT : PTHREAD_PRIO_NONE;
-    (void)pthread_mutexattr_setprotocol(&attr, protocol);
+    const int proto_rc = pthread_mutexattr_setprotocol(&attr, protocol);
+    if (proto_rc != 0) {
+        std::printf("[RT-MUTEX] [WARN] pthread_mutexattr_setprotocol(%s) failed (rc=%d: %s)\n",
+                    prio_inherit ? "PTHREAD_PRIO_INHERIT" : "PTHREAD_PRIO_NONE",
+                    proto_rc, std::strerror(proto_rc));
+        std::fflush(stdout);
+    }
     const int rc = pthread_mutex_init(mtx, &attr);
     (void)pthread_mutexattr_destroy(&attr);
     return (rc == 0);
