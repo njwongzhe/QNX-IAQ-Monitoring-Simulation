@@ -24,9 +24,9 @@ struct BrokerState {
     iaq::RunMode mode = iaq::RunMode::Resolution;
 
     // [DIAGRAM: latest_valid_telemetry + Subscriber Event Store]
-    bool                has_telemetry          = false;
+    bool                 has_telemetry          = false;
     iaq::IaqSensorRecord latest_valid_telemetry {};
-    std::uint32_t       last_seq               = 0U;
+    std::uint32_t        last_seq               = 0U;
 
     bool            has_subscriber = false;
     pid_t           sub_pid        = -1;
@@ -43,12 +43,15 @@ struct BrokerState {
     bool          shutdown_timer_armed = false;
     int           shutdown_self_coid   = -1;
 
-    // Broker statistics for summary output.
+    // Broker statistics for summary output (C vs. R).
     std::uint32_t verified_telemetry = 0U;
     std::uint32_t fetch_replies_sent = 0U;
     std::uint32_t rejected_packets   = 0U;
     std::uint32_t client_disconnects = 0U;
-    double        max_wcet_ms        = 0.0;
+    double        max_exec_ms        = 0.0;
+    double        max_resp_ms        = 0.0;
+    clockid_t     cpu_clk {};
+    bool          has_cpu_clk        = false;
 };
 
 std::atomic<bool> g_running { true };
@@ -99,7 +102,7 @@ bool parse_args(int argc, char* argv[], iaq::RunMode& mode) {
 }
 
 // ============================================================================
-// [DIAGRAM: Process 2 | Security Validation | PID Auth]
+// [DIAGRAM: Process 2 | Security Validation | PID Auth & Drop Packet]
 // Resolves sender executable identity via /proc/<pid>/exefile (QNX procfs)
 // and enforces least-privilege role separation between P1 and P3.
 // ============================================================================
@@ -156,17 +159,6 @@ bool authorize_pid(const struct _msg_info& info, iaq::IaqMsgType msg_type, Broke
     return (st.sub_pid < 0 || st.sub_pid == info.pid);
 }
 
-void print_record_line(const char* prefix, const iaq::IaqSensorRecord& r) {
-    std::printf("            %s: #%03u T=%.1fC H=%.1f%% CO2=%.0fppm TVOC=%.3fmg/m3 PM2.5=%.1f PM10=%.1f State=%u Fault=%u\n",
-                prefix, r.seq_num, r.temp_c, r.humidity_pct, r.co2_ppm,
-                r.tvoc_mg_m3, r.pm25_ug_m3, r.pm10_ug_m3,
-                static_cast<unsigned>(r.sensor_state),
-                static_cast<unsigned>(r.sensor_fault));
-}
-
-// ============================================================================
-// [DIAGRAM: Process 2 | Drop Packet -> Reply Message -> MsgError()]
-// ============================================================================
 void reject_packet(int rcvid, int err_code, BrokerState& st,
                    const char* msg_label, pid_t pid, const char* reason) {
     st.rejected_packets++;
@@ -174,6 +166,14 @@ void reject_packet(int rcvid, int err_code, BrokerState& st,
                 msg_label, static_cast<int>(pid), reason);
     std::fflush(stdout);
     (void)MsgError(rcvid, err_code);
+}
+
+void print_record_line(const char* prefix, const iaq::IaqSensorRecord& r) {
+    std::printf("            %s: #%03u T=%.1fC H=%.1f%% CO2=%.0fppm TVOC=%.3fmg/m3 PM2.5=%.1f PM10=%.1f State=%u Fault=%u\n",
+                prefix, r.seq_num, r.temp_c, r.humidity_pct, r.co2_ppm,
+                r.tvoc_mg_m3, r.pm25_ug_m3, r.pm10_ug_m3,
+                static_cast<unsigned>(r.sensor_state),
+                static_cast<unsigned>(r.sensor_fault));
 }
 
 // ============================================================================
@@ -270,7 +270,8 @@ void handle_fetch(int rcvid, const struct _msg_info& info,
 // ============================================================================
 void handle_telemetry(int rcvid, const struct _msg_info& info,
                       const iaq::IaqIpcMessage& msg, BrokerState& st) {
-    const std::uint64_t t_start = ClockCycles();
+    const std::uint64_t t_start   = ClockCycles();
+    const double cpu_start_ms     = st.has_cpu_clk ? iaq::thread_cpu_ms(st.cpu_clk) : 0.0;
 
     // 1. PID Auth.
     if (!authorize_pid(info, iaq::IaqMsgType::Telemetry, st)) {
@@ -306,12 +307,9 @@ void handle_telemetry(int rcvid, const struct _msg_info& info,
         return;
     }
 
-    // Baseline Stage 2 (CP2b): simulate 18 ms validation latency while P1 holds ring_mutex.
-    if (st.mode == iaq::RunMode::Baseline && msg.hdr.seq_num >= 41U && msg.hdr.seq_num <= 90U) {
-        iaq::busy_wait_ms(18.0);
-        std::printf("[P2-BROKER] [BASELINE] Telemetry #%u from PID=%d | Simulated IPC validation delay=18.0ms\n",
-                    msg.hdr.seq_num, static_cast<int>(info.pid));
-    }
+    // Symmetric security validation workload (7.5 ms, within P2's 10.0 ms WCET budget)
+    // executed identically in both Baseline and Resolution modes.
+    iaq::busy_wait_ms(7.5);
 
     // [DIAGRAM: True (Write Data) -> latest_valid_telemetry]
     const std::uint32_t prev_seq = st.last_seq;
@@ -328,20 +326,22 @@ void handle_telemetry(int rcvid, const struct _msg_info& info,
         (void)MsgDeliverEvent(st.sub_scoid, &st.sub_event);
     }
 
-    const double wcet_ms = iaq::cycles_to_ms(ClockCycles() - t_start);
-    if (wcet_ms > st.max_wcet_ms) {
-        st.max_wcet_ms = wcet_ms;
+    const double resp_ms = iaq::cycles_to_ms(ClockCycles() - t_start);
+    const double exec_ms = st.has_cpu_clk ? (iaq::thread_cpu_ms(st.cpu_clk) - cpu_start_ms) : resp_ms;
+    if (exec_ms > st.max_exec_ms) {
+        st.max_exec_ms = exec_ms;
+    }
+    if (resp_ms > st.max_resp_ms) {
+        st.max_resp_ms = resp_ms;
     }
 
-    if (st.mode == iaq::RunMode::Resolution || msg.hdr.seq_num == 45U || (msg.hdr.seq_num % 10U == 1U)) {
-        std::printf("[P2-BROKER] Telemetry #%u from PID=%d | PID=OK | Token=OK | Seq=%u>%u | CRC32=0x%08X [OK] -> MsgReply()%s (C=%.3fms)\n",
-                    msg.hdr.seq_num, static_cast<int>(info.pid),
-                    msg.hdr.seq_num, prev_seq, msg.hdr.crc32,
-                    st.has_subscriber ? " & Notify P3" : " (No subscriber)",
-                    wcet_ms);
-        print_record_line("Stored Data", st.latest_valid_telemetry);
-        std::fflush(stdout);
-    }
+    std::printf("[P2-BROKER] Telemetry #%u from PID=%d | PID=OK | Token=OK | Seq=%u>%u | CRC32=0x%08X [OK] -> MsgReply()%s (C=%.3fms, R=%.3fms)\n",
+                msg.hdr.seq_num, static_cast<int>(info.pid),
+                msg.hdr.seq_num, prev_seq, msg.hdr.crc32,
+                st.has_subscriber ? " & Notify P3" : " (No subscriber)",
+                exec_ms, resp_ms);
+    print_record_line("Stored Data", st.latest_valid_telemetry);
+    std::fflush(stdout);
 }
 
 // ============================================================================
@@ -408,9 +408,11 @@ int main(int argc, char* argv[]) {
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
 
-    // [MAIN STEP 2 | DIAGRAM: Process 2 (P=20, SCHED_FIFO)] Configure real-time scheduling.
+    // [MAIN STEP 2 | DIAGRAM: Process 2 (P=20, SCHED_FIFO)] Pin to CPU 0 & configure RT scheduling.
+    iaq::pin_thread_to_cpu0();
     iaq::set_thread_rt_priority(pthread_self(), SCHED_FIFO, iaq::kPrioSecurityBroker,
                                 "p2_broker", "[P2-BROKER]");
+    state.has_cpu_clk = (pthread_getcpuclockid(pthread_self(), &state.cpu_clk) == 0);
 
     // [MAIN STEP 3 | DIAGRAM: Initiate Channel -> name_attach()] Register named channel.
     g_attach = name_attach(nullptr, iaq::kBrokerChannelName, 0);
@@ -441,7 +443,9 @@ int main(int argc, char* argv[]) {
     while (g_running.load()) {
         const int rcvid = MsgReceive(g_attach->chid, &rx_buf, sizeof(rx_buf), &info);
         if (rcvid < 0) {
-            if (!g_running.load()) break;
+            if (!g_running.load()) {
+                break;
+            }
             continue;
         }
 
@@ -494,7 +498,10 @@ int main(int argc, char* argv[]) {
     std::printf(" Fetch Replies Sent     : %u\n", state.fetch_replies_sent);
     std::printf(" Rejected Packets       : %u\n", state.rejected_packets);
     std::printf(" Client Disconnects     : %u\n", state.client_disconnects);
-    std::printf(" Max Validation WCET    : %.3f ms (Budget: 10.0 ms)\n", state.max_wcet_ms);
+    std::printf(" Max Validation WCET    : %.3f ms (CPU Exec Budget: %.1f ms)\n",
+                state.max_exec_ms, iaq::kBrokerBudgetMs);
+    std::printf(" Max Validation Resp.   : %.3f ms (Deadline: %.1f ms)\n",
+                state.max_resp_ms, iaq::kBrokerDeadMs);
     std::printf("====================================================================\n");
     std::printf("[P2-BROKER]   Shutting down -> name_detach() complete.\n");
     std::fflush(stdout);
