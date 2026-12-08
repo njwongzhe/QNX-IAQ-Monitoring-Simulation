@@ -1,0 +1,1 @@
+All of the .kev and .log files in this folder are not committed to git since they are created dynamically.
