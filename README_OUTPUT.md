@@ -40,24 +40,26 @@ Demonstrates `PTHREAD_PRIO_INHERIT`, strict lock ordering (`ring_mutex` $\righta
 =================================================================
 [P1-STRESS]   Started CPU stress thread (P=35, SCHED_FIFO) on CPU 0.
 [P1-SENSOR]   Connected to Process 2 ('iaq_security_broker').
-[P1-SENSOR]   t=  50.2ms | #001 T=24.2C H=50% CO2=758 TVOC=0.17 PM2.5=10.6 PM10=25.6 -> State 0 (NORMAL) (C=1.81ms)
-[P1-WATCHDOG] t= 150.4ms | Liveness=OK | Response=0.02ms (D=10.0ms) [PASS]
-[P1-SENSOR]   t=1050.1ms | #021 T=27.8C H=54% CO2=1180 TVOC=0.45 PM2.5=11.2 PM10=28.0 -> State 1 (LEVEL-1 RISK) (C=1.92ms)
-[P1-ACTUATOR] State 1 (LEVEL-1 RISK) -> Fresh-Air Damper OPEN (50%), Exhaust Fan LOW, Alarm OFF | Response=0.32ms (D=10.0ms) [PASS]
-[P1-SENSOR]   t=2050.3ms | #041 T=31.4C H=64% CO2=2185 TVOC=1.38 PM2.5=27.8 PM10=60.8 -> State 2 (CRITICAL RISK) (C=2.04ms)
-[P1-ACTUATOR] State 2 (CRITICAL RISK) -> Damper FULL OPEN, Exhaust Fan HIGH, Local Alarm ON | Response=0.33ms (D=10.0ms) [PASS]
-[P1-SENSOR]   t=3550.2ms | #071 [SIM] Injecting frozen sensor stream (SensorNotWorking test)...
-[P1-WATCHDOG] t=3750.3ms | Liveness=FROZEN (SensorNotWorking!) | Response=0.34ms (D=10.0ms) [PASS]
-[P1-ACTUATOR] State 2 (CRITICAL RISK) -> FAIL-SAFE: Damper FULL OPEN, Fan HIGH, Local Alarm ON (Sensor Fault) | Response=0.35ms (D=10.0ms) [PASS]
-[P1-SENSOR]   t=4350.1ms | #087 T=24.5C H=50% CO2=780 TVOC=0.18 PM2.5=10.1 PM10=24.8 -> State 0 (NORMAL) (C=1.85ms)
-[P1-WATCHDOG] t=4500.2ms | Liveness=RECOVERED (Normal resumed) | Response=0.28ms (D=10.0ms) [PASS]
-[P1-ACTUATOR] State 0 (NORMAL) -> Damper CLOSED, Exhaust Fan OFF, Local Alarm OFF | Response=0.29ms (D=10.0ms) [PASS]
+[P1-SENSOR]   t=  95.6ms | #001 T=24.1C H=50% CO2=759 TVOC=0.17 PM2.5=10.5 PM10=25.5 -> State 0 (NORMAL) (C=5.65ms, R=14.25ms)
+[P1-WATCHDOG] t= 181.8ms | Liveness=OK | Response=0.00ms (D=10.0ms) [PASS]
+[P1-SENSOR]   t=1099.3ms | #021 T=25.4C H=51% CO2=909 TVOC=0.26 PM2.5=10.7 PM10=26.4 -> State 0 (NORMAL) (C=5.65ms, R=14.06ms)
+[P1-ACTUATOR] State 1 (LEVEL-1 RISK) -> Fresh-Air Damper OPEN (50%), Exhaust Fan LOW, Alarm OFF | Response=0.31ms (D=10.0ms) [PASS]
+[P1-SENSOR]   t=2106.2ms | #041 T=29.0C H=57% CO2=1516 TVOC=0.76 PM2.5=16.8 PM10=39.0 -> State 2 (CRITICAL RISK) (C=5.70ms, R=27.54ms)
+[P1-ACTUATOR] State 2 (CRITICAL RISK) -> Damper FULL OPEN, Exhaust Fan HIGH, Local Alarm ON | Response=0.91ms (D=10.0ms) [PASS]
+[P1-SENSOR]   t=3571.8ms | #071 [SIM] Injecting frozen sensor stream (SensorNotWorking test)...
+[P1-WATCHDOG] t=3924.9ms | Liveness=FROZEN (SensorNotWorking!) | Response=0.01ms (D=10.0ms) [PASS]
+[P1-ACTUATOR] State 2 (CRITICAL RISK) -> FAIL-SAFE: Damper FULL OPEN, Fan HIGH, Local Alarm ON (Sensor Fault) | Response=0.47ms (D=10.0ms) [PASS]
+[P1-SENSOR]   t=4399.7ms | #087 T=24.8C H=50% CO2=796 TVOC=0.19 PM2.5=10.0 PM10=24.9 -> State 0 (NORMAL) (C=5.62ms, R=27.51ms)
+[P1-WATCHDOG] t=4378.5ms | Liveness=RECOVERED (Normal resumed) | Response=4.77ms (D=10.0ms) [PASS]
+[P1-ACTUATOR] State 0 (NORMAL) -> Damper CLOSED, Exhaust Fan OFF, Local Alarm OFF | Response=5.31ms (D=10.0ms) [PASS]
 ...
 ===================== PROCESS 1 TIMING SUMMARY =====================
  Mode                   : resolution
- Max sensor_node WCET   : 2.45 ms (Budget: 8.0 ms)
- Max actuator_ctrl WCET : 0.35 ms (Budget: 3.0 ms, Deadline: 10.0 ms)
- Max Watchdog Response  : 0.42 ms (Deadline: 10.0 ms)
+ Max sensor_node WCET   : 7.13 ms (CPU Exec Budget: 8.0 ms)
+ Max sensor_node Resp.  : 28.18 ms (Deadline: 50.0 ms, incl. P=35 preemption)
+ Max actuator_ctrl WCET : 0.49 ms (CPU Exec Budget: 3.0 ms)
+ Max actuator_ctrl Resp.: 5.31 ms (Deadline: 10.0 ms)
+ Max Watchdog Response  : 4.77 ms (Deadline: 10.0 ms)
  Actuator Triggers      : 5
  Hard Deadline Misses   : 0
  Data Race Torn Reads   : 0
@@ -73,12 +75,12 @@ Demonstrates `PTHREAD_PRIO_INHERIT`, strict lock ordering (`ring_mutex` $\righta
  Mode: QNX RESOLUTION | Channel: /dev/name/local/iaq_security_broker
 =================================================================
 [P2-BROKER] Subscribe from PID=786455 (scoid=65537) | PID=OK | Token=OK -> MsgReply() [SENT] (Event registered)
-[P2-BROKER] Telemetry #1 from PID=786460 | PID=OK | Token=OK | Seq=1>0 | CRC32=0x8A3F19C2 [OK] -> MsgReply() & Notify P3 (C=0.045ms)
+[P2-BROKER] Telemetry #1 from PID=786460 | PID=OK | Token=OK | Seq=1>0 | CRC32=0x8A3F19C2 [OK] -> MsgReply() & Notify P3 (C=7.635ms, R=8.472ms)
             Stored Data: #001 T=24.2C H=50.0% CO2=758ppm TVOC=0.170mg/m3 PM2.5=10.6 PM10=25.6 State=0 Fault=0
 [P2-BROKER] Fetch from PID=786455 | PID=OK | Token=OK -> MsgReply() [SENT]
             Sent Data: #001 T=24.2C H=50.0% CO2=758ppm TVOC=0.170mg/m3 PM2.5=10.6 PM10=25.6 State=0 Fault=0
 ...
-[P2-BROKER] Telemetry #10 from PID=786460 | PID=OK | Token=OK | Seq=10>9 | CRC32=0x3B91E407 [OK] -> MsgReply() & Notify P3 (C=0.041ms)
+[P2-BROKER] Telemetry #10 from PID=786460 | PID=OK | Token=OK | Seq=10>9 | CRC32=0x3B91E407 [OK] -> MsgReply() & Notify P3 (C=7.627ms, R=8.277ms)
             Stored Data: #010 T=24.3C H=50.1% CO2=792ppm TVOC=0.185mg/m3 PM2.5=10.3 PM10=26.1 State=0 Fault=0
 [P2-BROKER] Fetch from PID=786455 | PID=OK | Token=OK -> MsgReply() [SENT]
             Sent Data: #010 T=24.3C H=50.1% CO2=792ppm TVOC=0.185mg/m3 PM2.5=10.3 PM10=26.1 State=0 Fault=0
@@ -88,7 +90,8 @@ Demonstrates `PTHREAD_PRIO_INHERIT`, strict lock ordering (`ring_mutex` $\righta
  Fetch Replies Sent     : 120
  Rejected Packets       : 0
  Client Disconnects     : 0
- Max Validation WCET    : 0.082 ms (Budget: 10.0 ms)
+ Max Validation WCET    : 8.103 ms (CPU Exec Budget: 10.0 ms)
+ Max Validation Resp.   : 21.184 ms (Deadline: 50.0 ms)
 ====================================================================
 ```
 
@@ -112,7 +115,7 @@ Demonstrates `PTHREAD_PRIO_INHERIT`, strict lock ordering (`ring_mutex` $\righta
 ===================== PROCESS 3 CLIENT SUMMARY =====================
  Batches Transmitted    : 12
  Samples Aggregated     : 120
- Max Aggregation WCET   : 0.44 ms (Budget: 40.0 ms)
+ Max Aggregation WCET   : 0.12 ms (CPU Exec Budget: 40.0 ms)
 ====================================================================
 ```
 
@@ -121,10 +124,10 @@ Includes **all 4 GenAI SDG advisory templates** (`[OPTIMAL - SDG 13]`, `[ADVISOR
 
 ```text
 =================================================================
- Windows Host IAQ Dashboard & C++17 GenAI Advisor Listening
+ Windows Host IAQ Dashboard & Rule-Based GenAI SDG Simulator
  Bind: 0.0.0.0:9000 (UDP) | Waiting for QNX Process 3 (10.0.2.2)...
 =================================================================
-[HOST-DASH] Batch #1 (Interval: 500.2 ms) | Raw JSON: {"batch_id":1,"samples":10,"avg_temp":24.20,"avg_hum":50.0,"avg_co2":775.4,"avg_tvoc":0.178,"avg_pm25":10.45,"avg_pm10":25.90,"max_state":0,"sensor_fault":0}
+[HOST-DASH] Batch #1 (Interval: N/A - first batch) | Raw JSON: {"batch_id":1,"samples":10,"avg_temp":24.20,"avg_hum":50.0,"avg_co2":775.4,"avg_tvoc":0.178,"avg_pm25":10.45,"avg_pm10":25.90,"max_state":0,"sensor_fault":0}
             Avg: T=24.2C | H=50% | CO2=775ppm | TVOC=0.18 | PM2.5=10.5 | PM10=25.9 | MaxState=0 | Fault=0
             GenAI -> [OPTIMAL - SDG 13] Indoor air quality nominal. Eco-standby ventilation active to save energy.
 
@@ -146,35 +149,38 @@ Includes **all 4 GenAI SDG advisory templates** (`[OPTIMAL - SDG 13]`, `[ADVISOR
 ## 3. Scenario 2: Baseline Concurrency Fault Mode (`--mode baseline`)
 
 ### 3.1 Process 1 (`./bin/p1_sensor_actuator --mode baseline --cycles 120`)
-Executes all three Phase 1 concurrency faults sequentially in a single run:
+Executes all four Phase 1 concurrency faults sequentially in a single run:
 
 ```text
 =================================================================
  Process 1 (sensor_node + actuator_ctrl + Watchdog) Starting
- Mode: BASELINE (3-Stage Fault Suite: Race -> PI+IPC Block -> Deadlock)
+ Mode: BASELINE (Fault Suite: Race -> PI -> IPC Block -> Deadlock)
  Stress Thread (P=35): STAGED | Cycles: 120 | CSV: traces/wcet_baseline.csv
 =================================================================
 [P1-SENSOR]   Connected to Process 2 ('iaq_security_broker').
 --- [STAGE 1: Cycles 1-40] CP1a Unsynchronized Ring-Buffer Data Race ---
 [P1-WATCHDOG] t= 300.5ms | [DATA RACE DETECTED] Torn/corrupted Ring-Buffer read! magic=0xDEADBEEF
 [P1-WATCHDOG] t= 600.8ms | [DATA RACE DETECTED] Torn/corrupted Ring-Buffer read! magic=0xDEADBEEF
---- [STAGE 2: Cycles 41-90] CP1b Priority Inversion (P=35) + CP2b IPC Blocking ---
+--- [STAGE 2a: Cycles 41-70] CP1b Pure Priority Inversion (P=35, Lock Released Before IPC) ---
 [P1-STRESS]   Started CPU stress thread (P=35, SCHED_FIFO) on CPU 0.
-[P1-WATCHDOG] t=2250.4ms | Liveness=OK | Response=24.18ms (D=10.0ms) [DEADLINE MISSED!]
-[P1-ACTUATOR] State 2 (CRITICAL RISK) -> Damper FULL OPEN, Exhaust Fan HIGH, Local Alarm ON | Response=19.65ms (D=10.0ms) [DEADLINE MISSED!]
+[P1-WATCHDOG] t=2550.4ms | Liveness=OK | Response=14.52ms (D=10.0ms) [DEADLINE MISSED!]
+--- [STAGE 2b: Cycles 71-90] CP2b Pure IPC Blocking (Lock Held Across MsgSend, No Stress) ---
+[P1-WATCHDOG] t=3600.4ms | Liveness=OK | Response=10.68ms (D=10.0ms) [DEADLINE MISSED!]
 --- [STAGE 3: Cycles 91-120] CP2a Nested-Lock Circular Deadlock ---
+[P1-ACTUATOR] [BASELINE_DEADLOCK] Holding alert_mutex -> sleeping 200ms before ring_mutex...
 [P1-WATCHDOG] [BASELINE_DEADLOCK] Holding ring_mutex -> waiting for alert_mutex...
-[P1-ACTUATOR] [BASELINE_DEADLOCK] Holding alert_mutex -> waiting for ring_mutex...
 [P1-SUPERVISOR] [DEADLOCK CONFIRMED] Watchdog & actuator_ctrl stalled in MUTEX deadlock for 1500.0ms!
 
 ===================== PROCESS 1 TIMING SUMMARY =====================
  Mode                   : baseline
- Max sensor_node WCET   : 26.40 ms (Budget: 8.0 ms)
- Max actuator_ctrl WCET : 19.65 ms (Budget: 3.0 ms, Deadline: 10.0 ms)
- Max Watchdog Response  : 24.18 ms (Deadline: 10.0 ms)
+ Max sensor_node WCET   : 13.40 ms (CPU Exec Budget: 8.0 ms)
+ Max sensor_node Resp.  : 41.20 ms (Deadline: 50.0 ms, incl. P=35 preemption)
+ Max actuator_ctrl WCET : 0.35 ms (CPU Exec Budget: 3.0 ms)
+ Max actuator_ctrl Resp.: 0.55 ms (Deadline: 10.0 ms)
+ Max Watchdog Response  : 16.52 ms (Deadline: 10.0 ms)
  Actuator Triggers      : 3
- Hard Deadline Misses   : 14
- Data Race Torn Reads   : 9
+ Hard Deadline Misses   : 10
+ Data Race Torn Reads   : 13
  Deadlock Events        : 1 (Circular wait observed)
 ====================================================================
 ```
@@ -183,14 +189,14 @@ Executes all three Phase 1 concurrency faults sequentially in a single run:
 
 ```text
 # Process 2
-[P2-BROKER] [BASELINE] Telemetry #45 from PID=786460 | Simulated IPC validation delay=18.0ms
+[P2-BROKER] Telemetry #45 from PID=786460 | PID=OK | Token=OK | Seq=45>44 | CRC32=0x8A3F19C2 [OK] -> MsgReply() & Notify P3 (C=7.512ms, R=7.540ms)
             Stored Data: #045 T=31.4C H=64.0% CO2=2185ppm TVOC=1.380mg/m3 PM2.5=27.8 PM10=60.8 State=2 Fault=0
 [P2-BROKER] Fetch from PID=786455 | PID=OK | Token=OK -> MsgReply() [SENT]
             Sent Data: #045 T=31.4C H=64.0% CO2=2185ppm TVOC=1.380mg/m3 PM2.5=27.8 PM10=60.8 State=2 Fault=0
 
 # Process 3
 [P3-CLIENT] Sample 10/10 fetched (#050) | T=31.4C H=64.0% CO2=2185ppm TVOC=1.380 PM2.5=27.8 PM10=60.8 State=2 Fault=0
-[P3-CLIENT] [WARN] Batch #5 (10/10 aggregated) delayed -> Interval=682.4ms -> UDP 10.0.2.2:9000 [SENT]
+[P3-CLIENT] [WARN] Batch #5 (10/10 aggregated) delayed -> Interval=682.4ms -> UDP 10.0.2.2:9000 [SENT] (C=0.28ms)
             Sent Data: Avg T=31.40C H=64.0% CO2=2185.0ppm TVOC=1.380mg/m3 PM2.5=27.80 PM10=60.80 MaxState=2 Fault=0
             Sent JSON: {"batch_id":5,"samples":10,"avg_temp":31.40,"avg_hum":64.0,"avg_co2":2185.0,"avg_tvoc":1.380,"avg_pm25":27.80,"avg_pm10":60.80,"max_state":2,"sensor_fault":0}
 
@@ -258,7 +264,7 @@ Usage: p1_sensor_actuator --mode <baseline|resolution> [--cycles N] [--inject-fa
 [P1-SENSOR] [WARN] pthread_setschedparam(SCHED_FIFO, P=30) failed (EPERM). Run as 'root' for real-time priorities!
 
 # UDP send failure or Windows port already in use
-[P3-CLIENT] [ERROR] sendto(10.0.2.2:9000) failed: Network unreachable (Check VirtualBox NAT Adapter 1!)
+[P3-CLIENT] [ERROR] sendto(10.0.2.2:9000) failed: Network unreachable (Check VirtualBox NAT Adapter 2!)
 [HOST-DASH] [ERROR] bind(0.0.0.0:9000) failed: WSAEADDRINUSE (10048). Close existing instance or choose another port.
 ```
 
@@ -292,5 +298,5 @@ cycle,timestamp_ns,mode,thread,response_ms,deadline_ms,deadline_miss,torn_read,s
 ```
 
 ### 7.3 QNX Momentics System Profiler (`.kev`) Expected Signatures
-- **`traces/baseline.kev`:** Shows `P=35` (`cpu_stress`) running continuously on CPU 0 while `sensor_node (P=30)` is `READY` holding `ring_mutex`, stalling `Watchdog (P=40)` in `MUTEX` wait for $> 10\text{ ms}$; Stage 3 shows permanent `MUTEX` deadlock on `tid 2` and `tid 4`.
-- **`traces/resolution.kev`:** Shows `sensor_node` dynamically boosted from **`30f` $\rightarrow$ `40f`** via `PTHREAD_PRIO_INHERIT` the instant `Watchdog (40f)` contends for `ring_mutex`, preempting `cpu_stress (35f)` and keeping all `Watchdog`/`actuator_ctrl` bars under $D_i = 10\text{ ms}$.
+- **`trace/kev/baseline_*.kev`:** Shows `P=35` (`cpu_stress`) running continuously on CPU 0 while `sensor_node (P=30)` is `READY` holding `ring_mutex`, stalling `Watchdog (P=40)` in `MUTEX` wait for $> 10\text{ ms}$; Stage 3 shows permanent `MUTEX` deadlock on `tid 2` and `tid 4`.
+- **`trace/kev/resolution_*.kev`:** Shows `sensor_node` dynamically boosted from **`30f` $\rightarrow$ `40f`** via `PTHREAD_PRIO_INHERIT` the instant `Watchdog (40f)` contends for `ring_mutex`, preempting `cpu_stress (35f)` and keeping all `Watchdog`/`actuator_ctrl` bars under $D_i = 10\text{ ms}$.
