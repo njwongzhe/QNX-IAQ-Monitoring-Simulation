@@ -234,8 +234,9 @@ The system supports **three execution modes**—corresponding to the three QNX M
 | Dimension | Baseline Mode (`IAQ_Baseline`)<br>`--mode baseline` (120 Cycles) | Resolution Mode (`IAQ_Resolution`)<br>`--mode resolution` (120 Cycles) | Security Fault-Injection Mode (`IAQ_Security_Faults`)<br>`--mode resolution --inject-faults` (40 Cycles) |
 | :--- | :--- | :--- | :--- |
 | **Stage 1: Data Race (`CP1a`)** | Cycles 1–40: `ring_mutex` **bypassed**. `Watchdog (P=40)` preempts `sensor_node (P=30)` mid-write $\rightarrow$ torn reads (`magic=0xDEADBEEF`). | `ring_mutex` (`PTHREAD_PRIO_INHERIT`) **enforced** $\rightarrow$ **0 torn reads**. | `ring_mutex` (`PTHREAD_PRIO_INHERIT`) **enforced** $\rightarrow$ **0 torn reads**. |
-| **Stage 2: Priority Inversion (`CP1b`) & IPC Blocking (`CP2b`)** | Cycles 41–90: `ring_mutex` uses `PTHREAD_PRIO_NONE`; `P=35` CPU stress thread enabled on CPU 0; P1 holds `ring_mutex` across `MsgSend()`; P2 adds 18 ms simulated validation delay $\rightarrow$ `Watchdog` & `actuator_ctrl` miss $D_i = 10\text{ ms}$ (`[DEADLINE MISSED!]`). | `PTHREAD_PRIO_INHERIT` boosts `sensor_node` (`P=30` $\rightarrow$ `P=40`) over `P=35` stress; `ring_mutex` released before `MsgSend()`; QNX SyncMP boosts P2 (`P=20` $\rightarrow$ `P=30`) $\rightarrow$ **0 deadline misses**. | Same `PTHREAD_PRIO_INHERIT` and QNX SyncMP guarantees as Resolution mode $\rightarrow$ **0 deadline misses**. |
-| **Stage 3: Circular Deadlock (`CP2a`) & Fail-Safe** | Cycles 91–120: `Watchdog` locks `ring_mutex` $\rightarrow$ `alert_mutex` while `actuator_ctrl` locks `alert_mutex` $\rightarrow$ `ring_mutex`. Both freeze in `MUTEX` deadlock for a 1.5 s observation window, then supervisor logs `[DEADLOCK CONFIRMED]` and prints summary. | Strict acyclic lock order (`ring_mutex` always before `alert_mutex`) + non-blocking `MsgSendPulse()` $\rightarrow$ **0 deadlocks**; completes State 0 $\rightarrow$ 1 $\rightarrow$ 2 $\rightarrow$ Watchdog `SensorNotWorking` fail-safe (Cycles 71–86) & recovery sweep. | Preserves strict acyclic lock order (`ring_mutex` $\rightarrow$ `alert_mutex`) and non-blocking `MsgSendPulse()` $\rightarrow$ **0 deadlocks** across its 40-cycle verification run. |
+| **Stage 2a: Priority Inversion (`CP1b`)** | Cycles 41–70: `ring_mutex` uses `PTHREAD_PRIO_NONE`; `P=35` CPU stress thread enabled on CPU 0; `ring_mutex` is released before `MsgSend()` $\rightarrow$ pure priority inversion causes `Watchdog` to miss $D_i = 10\text{ ms}$ (`[DEADLINE MISSED!]`). | `PTHREAD_PRIO_INHERIT` boosts `sensor_node` (`P=30` $\rightarrow$ `P=40`) over `P=35` stress; `ring_mutex` released before `MsgSend()`; QNX SyncMP boosts P2 (`P=20` $\rightarrow$ `P=30`) $\rightarrow$ **0 deadline misses**. | Same `PTHREAD_PRIO_INHERIT` and QNX SyncMP guarantees as Resolution mode $\rightarrow$ **0 deadline misses**. |
+| **Stage 2b: IPC Blocking (`CP2b`)** | Cycles 71–90: `P=35` stress disabled; P1 holds `ring_mutex` across `MsgSend()` while P2 executes its symmetric `7.5 ms` validation workload (within P2's `10.0 ms` budget) $\rightarrow$ transitive IPC blocking causes `Watchdog` to miss $D_i = 10\text{ ms}$ (`[DEADLINE MISSED!]`). | `ring_mutex` released *before* `MsgSend()` (decoupled from P2's `7.5 ms` validation) $\rightarrow$ **0 deadline misses**. | Same decoupled `MsgSend()` and QNX SyncMP guarantees as Resolution mode $\rightarrow$ **0 deadline misses**. |
+| **Stage 3: Circular Deadlock (`CP2a`) & Fail-Safe** | Cycles 91–120: `Watchdog` locks `ring_mutex` $\rightarrow$ `alert_mutex` while `actuator_ctrl` locks `alert_mutex` $\rightarrow$ `ring_mutex` (after a `200 ms` yield). Both freeze in `MUTEX` deadlock for a 1.5 s observation window, then supervisor logs `[DEADLOCK CONFIRMED]` and prints summary. | Strict acyclic lock order (`ring_mutex` always before `alert_mutex`) + non-blocking `MsgSendPulse()` $\rightarrow$ **0 deadlocks**; completes State 0 $\rightarrow$ 1 $\rightarrow$ 2 $\rightarrow$ Watchdog `SensorNotWorking` fail-safe (Cycles 71–86) & recovery sweep. | Preserves strict acyclic lock order (`ring_mutex` $\rightarrow$ `alert_mutex`) and non-blocking `MsgSendPulse()` $\rightarrow$ **0 deadlocks** across its 40-cycle verification run. |
 | **IPC Security Probes (`--inject-faults`)** | Inactive. | Inactive. | **Active** on P1 (at Cycle 10) & P3: injects all 4 attack probes into Process 2 (`ipc_security_broker`) and verifies `MsgError()` rejection without disrupting real-time guarantees:<br>1. P3 unauthorized sender PID on `MSG_TYPE_TELEMETRY` (`EACCES`)<br>2. P3 invalid session token `0x0000DEAD` on `MSG_TYPE_FETCH` (`EACCES`)<br>3. P1 replay attack `seq_num <= last_seq` (`EILSEQ`)<br>4. P1 tampered IEEE CRC-32 payload `0xBAD0C0DE` (`EBADMSG`) |
 
 <br />
@@ -290,15 +291,17 @@ QNX-IAQ-Monitoring-Simulation/
     *   `kPulseCodeTimerTick` (`_PULSE_CODE_MINAVAIL + 0`): Periodic POSIX timer pulse (`sensor_node` 50 ms, `Watchdog` 150 ms).
     *   `kPulseCodeStateChange` (`_PULSE_CODE_MINAVAIL + 1`): Internal Process 1 state-flip pulse (`sensor_node` $\rightarrow$ `actuator_ctrl`).
     *   `kPulseCodeNewTelemetry` (`_PULSE_CODE_MINAVAIL + 2`): Async notification (`Process 2` $\rightarrow$ `Process 3` via `MsgDeliverEvent`).
+    *   `kPulseCodeShutdown` (`_PULSE_CODE_MINAVAIL + 3`): Clean shutdown cascade pulse (`Process 1` $\rightarrow$ `Process 2` $\rightarrow$ `Process 3`).
 *   **Trivially Copyable IPC Structs** (`include/common.hpp`):
     ```cpp
     constexpr std::uint32_t kRecordMagicValid = 0x5A415131U; // "ZAQ1"
     constexpr std::uint32_t kRecordMagicTorn  = 0xDEADBEEFU; // Torn-read marker in baseline CP1a
 
     enum class IaqMsgType : std::uint32_t {
-        Subscribe = 1U,
-        Telemetry = 2U,
-        Fetch     = 3U
+        Subscribe = 1U, // MSG_TYPE_SUBSCRIBE
+        Telemetry = 2U, // MSG_TYPE_TELEMETRY
+        Fetch     = 3U, // MSG_TYPE_FETCH
+        Shutdown  = 4U  // MSG_TYPE_SHUTDOWN (Process 1 -> Process 2 graceful cascade)
     };
 
     struct IaqSensorRecord {
@@ -323,11 +326,16 @@ QNX-IAQ-Monitoring-Simulation/
         std::uint32_t crc32;
     };
 
+    struct IaqSubscribePayload {
+        struct sigevent telemetry_event; // Delivered on verified telemetry (kPulseCodeNewTelemetry)
+        struct sigevent shutdown_event;  // Delivered when Process 2 shuts down (kPulseCodeShutdown)
+    };
+
     struct IaqIpcMessage {
         IaqMsgHeader hdr;
         union {
-            struct sigevent event;
-            IaqSensorRecord record;
+            IaqSubscribePayload subscribe;
+            IaqSensorRecord     record;
         } payload;
     };
     ```
