@@ -8,11 +8,11 @@
 // ============================================================================
 // [DIAGRAM: Process 1 | Edge Sensing & Safety Control (Modules 1 & 2)]
 // Single-process, multi-threaded QNX RTOS implementation containing:
-//   - sensor_node (P=30, SCHED_FIFO, 50ms CLOCK_MONOTONIC timer)
-//   - Ring-Buffer (Shared) with PTHREAD_PRIO_INHERIT (Resolution) / NONE (Baseline)
+//   - sensor_node   (P=30, SCHED_FIFO, 50 ms CLOCK_MONOTONIC timer)
+//   - Ring-Buffer   (Shared) with PTHREAD_PRIO_INHERIT (Resolution) / NONE (Baseline)
 //   - actuator_ctrl (P=40, SCHED_FIFO, MsgReceivePulse + pthread_cond_wait)
-//   - Watchdog (P=40, SCHED_FIFO, 150ms CLOCK_MONOTONIC timer)
-//   - cpu_stress (P=35, SCHED_FIFO, CPU 0 priority-inversion stress thread)
+//   - Watchdog      (P=40, SCHED_FIFO, 150 ms CLOCK_MONOTONIC timer)
+//   - cpu_stress    (P=35, SCHED_FIFO, CPU 0 priority-inversion stress thread)
 // ============================================================================
 
 namespace {
@@ -42,12 +42,18 @@ struct SharedState {
     bool         pending_action  = false;
     std::uint64_t trigger_cycles = 0ULL;
 
+    // Lock-free mirror of Watchdog's sensor_fault decision so sensor_node can
+    // attach genuine Watchdog-detected fault status to IPC telemetry without
+    // acquiring alert_mutex (preserving strict acyclic lock ordering).
+    std::atomic<bool> watchdog_fault_flag { false };
+
     // [DIAGRAM: WCET Logging & CSV Export]
     pthread_mutex_t stats_mutex {};
     FILE* csv_file = nullptr;
     double max_sensor_exec_ms   = 0.0;
     double max_sensor_resp_ms   = 0.0;
-    double max_actuator_wcet_ms = 0.0;
+    double max_actuator_exec_ms = 0.0;
+    double max_actuator_resp_ms = 0.0;
     double max_watchdog_resp_ms = 0.0;
     std::uint32_t actuator_triggers = 0U;
     std::uint32_t hard_misses       = 0U;
@@ -67,6 +73,7 @@ struct SharedState {
     std::atomic<std::uint32_t> current_cycle { 0U };
 
     // Deadlock observation flags for Baseline Stage 3 (CP2a).
+    std::atomic<bool> act_holding_alert { false };
     std::atomic<bool> wd_attempting_deadlock { false };
     std::atomic<bool> act_attempting_deadlock { false };
     std::atomic<bool> deadlock_confirmed { false };
@@ -135,25 +142,9 @@ double elapsed_ms() {
     return static_cast<double>(iaq::monotonic_now_ns() - g_state.t0_ns) / 1000000.0;
 }
 
-struct timespec ns_to_timespec(std::uint64_t ns) {
-    struct timespec ts {};
-    ts.tv_sec  = static_cast<time_t>(ns / 1000000000ULL);
-    ts.tv_nsec = static_cast<long>(ns % 1000000000ULL);
-    return ts;
-}
-
-double thread_cpu_ms(clockid_t cpu_clk) {
-    struct timespec ts {};
-    if (clock_gettime(cpu_clk, &ts) != 0) {
-        return 0.0;
-    }
-    return static_cast<double>(ts.tv_sec) * 1000.0 +
-           static_cast<double>(ts.tv_nsec) / 1000000.0;
-}
-
 // ============================================================================
 // [DIAGRAM: Process 1 | WCET Logging]
-// Thread-safe CSV logging and summary metric aggregation.
+// Thread-safe CSV logging and summary metric aggregation (C vs. R).
 // ============================================================================
 void record_wcet_metric(const char* thread_name, std::uint32_t cycle,
                         double resp_ms, double deadline_ms,
@@ -164,19 +155,32 @@ void record_wcet_metric(const char* thread_name, std::uint32_t cycle,
     pthread_mutex_lock(&g_state.stats_mutex);
 
     if (std::strcmp(thread_name, "sensor_node") == 0) {
-        if (resp_ms > g_state.max_sensor_resp_ms) g_state.max_sensor_resp_ms = resp_ms;
+        if (resp_ms > g_state.max_sensor_resp_ms) {
+            g_state.max_sensor_resp_ms = resp_ms;
+        }
         if (exec_ms >= 0.0 && exec_ms > g_state.max_sensor_exec_ms) {
             g_state.max_sensor_exec_ms = exec_ms;
         }
     } else if (std::strcmp(thread_name, "actuator_ctrl") == 0) {
-        if (resp_ms > g_state.max_actuator_wcet_ms) g_state.max_actuator_wcet_ms = resp_ms;
+        if (resp_ms > g_state.max_actuator_resp_ms) {
+            g_state.max_actuator_resp_ms = resp_ms;
+        }
+        if (exec_ms >= 0.0 && exec_ms > g_state.max_actuator_exec_ms) {
+            g_state.max_actuator_exec_ms = exec_ms;
+        }
         g_state.actuator_triggers++;
     } else if (std::strcmp(thread_name, "watchdog") == 0) {
-        if (resp_ms > g_state.max_watchdog_resp_ms) g_state.max_watchdog_resp_ms = resp_ms;
+        if (resp_ms > g_state.max_watchdog_resp_ms) {
+            g_state.max_watchdog_resp_ms = resp_ms;
+        }
     }
 
-    if (missed) g_state.hard_misses++;
-    if (torn)   g_state.torn_reads++;
+    if (missed) {
+        g_state.hard_misses++;
+    }
+    if (torn) {
+        g_state.torn_reads++;
+    }
 
     if (g_state.csv_file != nullptr) {
         std::fprintf(g_state.csv_file,
@@ -202,8 +206,8 @@ void record_wcet_metric(const char* thread_name, std::uint32_t cycle,
 // ============================================================================
 iaq::IaqSensorRecord generate_simulated_sample(std::uint32_t cycle) {
     iaq::IaqSensorRecord rec {};
-    rec.magic = iaq::kRecordMagicValid;
-    rec.seq_num = cycle;
+    rec.magic        = iaq::kRecordMagicValid;
+    rec.seq_num      = cycle;
     rec.timestamp_ns = iaq::monotonic_now_ns();
 
     const float jitter = static_cast<float>(cycle % 5U) * 0.1F;
@@ -211,68 +215,70 @@ iaq::IaqSensorRecord generate_simulated_sample(std::uint32_t cycle) {
     if (g_cfg.mode == iaq::RunMode::Resolution) {
         if (cycle <= 20U) {
             // State 0 (NORMAL): all 6 parameters within safe bounds.
-            rec.temp_c = 24.1F + jitter * 0.2F;
+            rec.temp_c       = 24.1F + jitter * 0.2F;
             rec.humidity_pct = 50.0F + jitter * 0.2F;
-            rec.co2_ppm = 755.0F + static_cast<float>(cycle % 10U) * 4.0F;
-            rec.tvoc_mg_m3 = 0.17F + jitter * 0.01F;
-            rec.pm25_ug_m3 = 10.5F - jitter * 0.1F;
-            rec.pm10_ug_m3 = 25.5F + jitter * 0.2F;
+            rec.co2_ppm      = 755.0F + static_cast<float>(cycle % 10U) * 4.0F;
+            rec.tvoc_mg_m3   = 0.17F + jitter * 0.01F;
+            rec.pm25_ug_m3   = 10.5F - jitter * 0.1F;
+            rec.pm10_ug_m3   = 25.5F + jitter * 0.2F;
         } else if (cycle <= 40U) {
             // State 1 (LEVEL-1 RISK): moderate CO2, temperature, and TVOC elevation.
-            rec.temp_c = 27.8F + jitter * 0.1F;
-            rec.humidity_pct = 54.0F;
-            rec.co2_ppm = 1180.0F + jitter * 5.0F;
-            rec.tvoc_mg_m3 = 0.45F + jitter * 0.01F;
-            rec.pm25_ug_m3 = 11.2F;
-            rec.pm10_ug_m3 = 28.0F;
+            rec.temp_c       = 27.8F + jitter * 0.1F;
+            rec.humidity_pct = 54.0F + jitter * 0.1F;
+            rec.co2_ppm      = 1180.0F + jitter * 5.0F;
+            rec.tvoc_mg_m3   = 0.45F + jitter * 0.01F;
+            rec.pm25_ug_m3   = 11.2F + jitter * 0.1F;
+            rec.pm10_ug_m3   = 28.0F + jitter * 0.2F;
         } else if (cycle <= 70U) {
             // State 2 (CRITICAL RISK): severe classroom air degradation.
-            rec.temp_c = 31.4F + jitter * 0.1F;
-            rec.humidity_pct = 64.0F;
-            rec.co2_ppm = 2185.0F + jitter * 8.0F;
-            rec.tvoc_mg_m3 = 1.38F + jitter * 0.02F;
-            rec.pm25_ug_m3 = 27.8F;
-            rec.pm10_ug_m3 = 60.8F;
+            rec.temp_c       = 31.4F + jitter * 0.1F;
+            rec.humidity_pct = 64.0F + jitter * 0.1F;
+            rec.co2_ppm      = 2185.0F + jitter * 8.0F;
+            rec.tvoc_mg_m3   = 1.38F + jitter * 0.02F;
+            rec.pm25_ug_m3   = 27.8F + jitter * 0.1F;
+            rec.pm10_ug_m3   = 60.8F + jitter * 0.2F;
         } else if (cycle <= 86U) {
-            // Frozen sensor stream to trigger Watchdog SensorNotWorking rule.
-            rec.temp_c = 25.0F;
+            // Frozen sensor stream (constant readings) to test Watchdog SensorNotWorking rule.
+            rec.temp_c       = 25.0F;
             rec.humidity_pct = 50.0F;
-            rec.co2_ppm = 800.0F;
-            rec.tvoc_mg_m3 = 0.20F;
-            rec.pm25_ug_m3 = 10.0F;
-            rec.pm10_ug_m3 = 25.0F;
+            rec.co2_ppm      = 800.0F;
+            rec.tvoc_mg_m3   = 0.20F;
+            rec.pm25_ug_m3   = 10.0F;
+            rec.pm10_ug_m3   = 25.0F;
         } else {
             // Recovery back to State 0 (NORMAL).
-            rec.temp_c = 24.4F + jitter * 0.1F;
-            rec.humidity_pct = 50.2F;
-            rec.co2_ppm = 780.0F + static_cast<float>(cycle % 6U) * 3.0F;
-            rec.tvoc_mg_m3 = 0.18F + jitter * 0.01F;
-            rec.pm25_ug_m3 = 10.1F;
-            rec.pm10_ug_m3 = 24.8F;
+            rec.temp_c       = 24.4F + jitter * 0.1F;
+            rec.humidity_pct = 50.2F + jitter * 0.1F;
+            rec.co2_ppm      = 780.0F + static_cast<float>(cycle % 6U) * 3.0F;
+            rec.tvoc_mg_m3   = 0.18F + jitter * 0.01F;
+            rec.pm25_ug_m3   = 10.1F + jitter * 0.1F;
+            rec.pm10_ug_m3   = 24.8F + jitter * 0.2F;
         }
     } else {
-        // Baseline mode: State 0 (1..40), State 2 (41..90), State 1/2 flip (91..120).
+        // Baseline mode: State 0 (1..40), State 2 (41..90), natural State 1 flip (91..120).
+        // Realistic jitter is preserved across all stages so Watchdog does not false-trigger
+        // SensorNotWorking on constant readings during Stage 2.
         if (cycle <= 40U) {
-            rec.temp_c = 24.2F + jitter * 0.2F;
-            rec.humidity_pct = 50.0F;
-            rec.co2_ppm = 770.0F + static_cast<float>(cycle % 8U) * 4.0F;
-            rec.tvoc_mg_m3 = 0.18F;
-            rec.pm25_ug_m3 = 10.4F;
-            rec.pm10_ug_m3 = 25.6F;
+            rec.temp_c       = 24.2F + jitter * 0.2F;
+            rec.humidity_pct = 50.0F + jitter * 0.2F;
+            rec.co2_ppm      = 770.0F + static_cast<float>(cycle % 8U) * 4.0F;
+            rec.tvoc_mg_m3   = 0.18F + jitter * 0.01F;
+            rec.pm25_ug_m3   = 10.4F + jitter * 0.1F;
+            rec.pm10_ug_m3   = 25.6F + jitter * 0.2F;
         } else if (cycle <= 90U) {
-            rec.temp_c = 31.4F;
-            rec.humidity_pct = 64.0F;
-            rec.co2_ppm = 2185.0F;
-            rec.tvoc_mg_m3 = 1.38F;
-            rec.pm25_ug_m3 = 27.8F;
-            rec.pm10_ug_m3 = 60.8F;
+            rec.temp_c       = 31.4F + jitter * 0.1F;
+            rec.humidity_pct = 64.0F + jitter * 0.1F;
+            rec.co2_ppm      = 2185.0F + jitter * 8.0F;
+            rec.tvoc_mg_m3   = 1.38F + jitter * 0.02F;
+            rec.pm25_ug_m3   = 27.8F + jitter * 0.1F;
+            rec.pm10_ug_m3   = 60.8F + jitter * 0.2F;
         } else {
-            rec.temp_c = 28.0F;
-            rec.humidity_pct = 55.0F;
-            rec.co2_ppm = 1250.0F;
-            rec.tvoc_mg_m3 = 0.50F;
-            rec.pm25_ug_m3 = 12.0F;
-            rec.pm10_ug_m3 = 30.0F;
+            rec.temp_c       = 28.0F + jitter * 0.1F;
+            rec.humidity_pct = 55.0F + jitter * 0.1F;
+            rec.co2_ppm      = 1250.0F + jitter * 5.0F;
+            rec.tvoc_mg_m3   = 0.50F + jitter * 0.01F;
+            rec.pm25_ug_m3   = 12.0F + jitter * 0.1F;
+            rec.pm10_ug_m3   = 30.0F + jitter * 0.2F;
         }
     }
 
@@ -281,15 +287,11 @@ iaq::IaqSensorRecord generate_simulated_sample(std::uint32_t cycle) {
 
 // ============================================================================
 // [DIAGRAM: Process 1 - sensor_node | Noise / Context Aware Filtering]
-// Applies a 3-sample moving-average filter while preserving frozen-stream
-// invariance during SensorNotWorking testing (cycles 71..86 in Resolution).
+// Always applies the 3-sample moving-average filter without special-case bypasses.
 // ============================================================================
 class ContextFilter {
 public:
-    iaq::IaqSensorRecord apply(const iaq::IaqSensorRecord& raw, bool freeze_active) {
-        if (freeze_active) {
-            return raw;
-        }
+    iaq::IaqSensorRecord apply(const iaq::IaqSensorRecord& raw) {
         history_[idx_] = raw;
         idx_ = (idx_ + 1U) % 3U;
         if (count_ < 3U) {
@@ -322,7 +324,7 @@ private:
 };
 
 // ============================================================================
-// [DIAGRAM: Host OS / SIL | Fault-Injection Test Harness (P1 Security Probes)]
+// [DIAGRAM: SIL Fault-Injection Harness (P1 Security Probes)]
 // Sends Probe 3 (replay seq_num <= last_seq) and Probe 4 (tampered CRC-32).
 // ============================================================================
 void run_p1_security_fault_probes(std::uint32_t valid_seq_so_far) {
@@ -364,27 +366,180 @@ void run_p1_security_fault_probes(std::uint32_t valid_seq_so_far) {
 }
 
 // ============================================================================
-// [DIAGRAM: Host OS / SIL | CPU-Load Stress Thread (P=35, SCHED_FIFO)]
-// Preempts sensor_node (P=30) on CPU 0 in Baseline Stage 2 unless boosted by PIP.
+// [DIAGRAM: Process 1 - sensor_node (P=30, SCHED_FIFO) | 50ms Trigger]
+// Samples simulated sensors, filters, updates Ring-Buffer, evaluates CEP rules,
+// sends MsgSendPulse() on state flip, and sends MsgSend() telemetry to P2.
 // ============================================================================
-void* cpu_stress_thread(void* /*arg*/) {
+void* sensor_node_thread(void* /*arg*/) {
     iaq::pin_thread_to_cpu0();
-    iaq::set_thread_rt_priority(pthread_self(), SCHED_FIFO, iaq::kPrioCpuStress,
-                                "p1_stress", "[P1-STRESS]");
-    std::printf("[P1-STRESS]   Started CPU stress thread (P=%d, SCHED_FIFO) on CPU 0.\n",
-                iaq::kPrioCpuStress);
-    std::fflush(stdout);
+    iaq::set_thread_rt_priority(pthread_self(), SCHED_FIFO, iaq::kPrioSensorNode,
+                                "p1_sensor", "[P1-SENSOR]");
 
-    struct timespec rest {};
-    rest.tv_sec  = 0;
-    rest.tv_nsec = 16000000L; // 16 ms yield window so qconn/SSH remain responsive.
+    const int chid = ChannelCreate(0);
+    const int coid = ConnectAttach(0, 0, chid, _NTO_SIDE_CHANNEL, 0);
 
-    while (g_state.running.load() && !g_state.sensor_done.load()) {
-        if (g_state.stress_active.load()) {
-            iaq::busy_wait_ms(14.0);
+    struct sigevent sev {};
+    SIGEV_PULSE_INIT(&sev, coid, iaq::kPrioSensorNode, iaq::kPulseCodeTimerTick, 0);
+
+    timer_t timer_id {};
+    timer_create(CLOCK_MONOTONIC, &sev, &timer_id);
+
+    clockid_t cpu_clk {};
+    const bool has_cpu_clk = (pthread_getcpuclockid(pthread_self(), &cpu_clk) == 0);
+
+    struct itimerspec its {};
+    its.it_value            = iaq::ns_to_timespec(g_state.timer_origin_ns + 50000000ULL);
+    its.it_interval.tv_sec  = 0;
+    its.it_interval.tv_nsec = 50000000L;
+    timer_settime(timer_id, TIMER_ABSTIME, &its, nullptr);
+
+    ContextFilter filter;
+    std::uint8_t last_sent_state = 0U;
+    bool stage1_banner   = false;
+    bool stage2a_banner  = false;
+    bool stage2b_banner  = false;
+    bool stage3_banner   = false;
+    bool freeze_banner   = false;
+    bool faults_injected = false;
+
+    struct _pulse pulse {};
+    for (std::uint32_t cyc = 1U; cyc <= g_cfg.max_cycles && g_state.running.load(); ++cyc) {
+        const int rcvid = MsgReceivePulse(chid, &pulse, sizeof(pulse), nullptr);
+        if (rcvid < 0 || pulse.code != iaq::kPulseCodeTimerTick) {
+            --cyc;
+            continue;
         }
-        nanosleep(&rest, nullptr);
+
+        const std::uint64_t t_start   = ClockCycles();
+        const double cpu_start_ms     = has_cpu_clk ? iaq::thread_cpu_ms(cpu_clk) : 0.0;
+        g_state.current_cycle.store(cyc);
+
+        // Print Baseline stage transitions and activate Stage 2a/2b stress dynamically.
+        if (g_cfg.mode == iaq::RunMode::Baseline) {
+            if (cyc == 1U && !stage1_banner) {
+                std::printf("--- [STAGE 1: Cycles 1-40] CP1a Unsynchronized Ring-Buffer Data Race ---\n");
+                stage1_banner = true;
+            } else if (cyc == 41U && !stage2a_banner) {
+                std::printf("--- [STAGE 2a: Cycles 41-70] CP1b Pure Priority Inversion (P=35, Lock Released Before IPC) ---\n");
+                g_state.stress_active.store(true);
+                stage2a_banner = true;
+            } else if (cyc == 71U && !stage2b_banner) {
+                std::printf("--- [STAGE 2b: Cycles 71-90] CP2b Pure IPC Blocking (Lock Held Across MsgSend, No Stress) ---\n");
+                g_state.stress_active.store(false);
+                stage2b_banner = true;
+            } else if (cyc == 91U && !stage3_banner) {
+                std::printf("--- [STAGE 3: Cycles 91-120] CP2a Nested-Lock Circular Deadlock ---\n");
+                g_state.stress_active.store(false);
+                stage3_banner = true;
+            }
+        } else if (cyc == 71U && !freeze_banner) {
+            std::printf("[P1-SENSOR]   t=%6.1fms | #%03u [SIM] Injecting frozen sensor stream (SensorNotWorking test)...\n",
+                        elapsed_ms(), cyc);
+            freeze_banner = true;
+        }
+
+        // [DIAGRAM: Simulated Sensors -> Noise / Context Aware Filtering]
+        const iaq::IaqSensorRecord raw = generate_simulated_sample(cyc);
+        iaq::IaqSensorRecord filtered  = filter.apply(raw);
+
+        // [DIAGRAM: (2) Pass Data -> Threshold Evaluation -> Compare last_sent_state]
+        filtered.sensor_state = iaq::evaluate_iaq_cep_state(filtered);
+        // Report only genuine Watchdog-detected faults (never hardcoded by cycle).
+        const bool wd_fault   = g_state.watchdog_fault_flag.load(std::memory_order_acquire);
+        filtered.sensor_fault = wd_fault ? 1U : 0U;
+
+        const bool bypass_ring_lock = (g_cfg.mode == iaq::RunMode::Baseline && cyc <= 40U);
+        const bool hold_ring_ipc    = (g_cfg.mode == iaq::RunMode::Baseline && cyc >= 71U && cyc <= 90U);
+
+        // [DIAGRAM: (1) Write Data -> Ring-Buffer (Shared)]
+        // Symmetric 5.5 ms Ring-Buffer write window across Baseline & Resolution (within 8.0 ms budget).
+        if (bypass_ring_lock) {
+            // CP1a: non-atomic split write without mutex, leaving a genuine partial/torn record window.
+            const std::size_t next_slot = (g_state.ring_head + 1U) % kRingCapacity;
+            volatile std::uint32_t* magic_ptr = &g_state.ring_buffer[next_slot].magic;
+            *magic_ptr = iaq::kRecordMagicTorn;
+            g_state.ring_buffer[next_slot].seq_num      = filtered.seq_num;
+            g_state.ring_buffer[next_slot].timestamp_ns = filtered.timestamp_ns;
+            g_state.ring_buffer[next_slot].temp_c       = filtered.temp_c;
+            g_state.ring_buffer[next_slot].humidity_pct = filtered.humidity_pct;
+            g_state.ring_buffer[next_slot].co2_ppm      = filtered.co2_ppm;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            g_state.ring_head     = next_slot;
+            g_state.ring_has_data = true;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+
+            iaq::busy_wait_ms(5.5);
+
+            g_state.ring_buffer[next_slot].tvoc_mg_m3   = filtered.tvoc_mg_m3;
+            g_state.ring_buffer[next_slot].pm25_ug_m3   = filtered.pm25_ug_m3;
+            g_state.ring_buffer[next_slot].pm10_ug_m3   = filtered.pm10_ug_m3;
+            g_state.ring_buffer[next_slot].sensor_state = filtered.sensor_state;
+            g_state.ring_buffer[next_slot].sensor_fault = filtered.sensor_fault;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            *magic_ptr = iaq::kRecordMagicValid;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        } else {
+            pthread_mutex_lock(&g_state.ring_mutex);
+            const std::size_t next_slot = (g_state.ring_head + 1U) % kRingCapacity;
+            g_state.ring_buffer[next_slot] = filtered;
+            g_state.ring_head              = next_slot;
+            g_state.ring_has_data          = true;
+
+            iaq::busy_wait_ms(5.5);
+            if (!hold_ring_ipc) {
+                pthread_mutex_unlock(&g_state.ring_mutex);
+            }
+        }
+
+        // [DIAGRAM: If State Flip -> MsgSendPulse() Anomaly Interrupts (Pass Status)]
+        if (filtered.sensor_state != last_sent_state) {
+            last_sent_state = filtered.sensor_state;
+            MsgSendPulse(g_state.actuator_self_coid, iaq::kPrioActuatorWatchdog,
+                         iaq::kPulseCodeStateChange, static_cast<int>(filtered.sensor_state));
+        }
+
+        // [DIAGRAM: (5) MsgSend() with CRC-32 & Token & seq_num -> Process 2]
+        if (g_state.broker_coid >= 0) {
+            iaq::IaqIpcMessage msg {};
+            msg.hdr.msg_type      = iaq::IaqMsgType::Telemetry;
+            msg.hdr.session_token = iaq::kValidSessionToken;
+            msg.hdr.seq_num       = filtered.seq_num;
+            msg.payload.record    = filtered;
+            msg.hdr.crc32         = iaq::compute_crc32(&msg.payload.record, sizeof(msg.payload.record));
+            (void)MsgSend(g_state.broker_coid, &msg, sizeof(msg), nullptr, 0);
+        }
+
+        if (hold_ring_ipc) {
+            pthread_mutex_unlock(&g_state.ring_mutex);
+        }
+
+        const double resp_ms = iaq::cycles_to_ms(ClockCycles() - t_start);
+        const double exec_ms = has_cpu_clk ? (iaq::thread_cpu_ms(cpu_clk) - cpu_start_ms) : resp_ms;
+        iaq::safe_trace_log(1, "SENSOR_CYCLE");
+        record_wcet_metric("sensor_node", cyc, resp_ms, iaq::kSensorPeriodMs,
+                           false, false, filtered.sensor_state, wd_fault, exec_ms);
+
+        if (cyc == 1U || cyc == 21U || cyc == 41U || cyc == 87U) {
+            std::printf("[P1-SENSOR]   t=%6.1fms | #%03u T=%.1fC H=%.0f%% CO2=%.0f TVOC=%.2f PM2.5=%.1f PM10=%.1f -> State %u (%s) (C=%.2fms, R=%.2fms)\n",
+                        elapsed_ms(), cyc,
+                        filtered.temp_c, filtered.humidity_pct, filtered.co2_ppm,
+                        filtered.tvoc_mg_m3, filtered.pm25_ug_m3, filtered.pm10_ug_m3,
+                        static_cast<unsigned>(filtered.sensor_state),
+                        iaq::state_to_label(filtered.sensor_state),
+                        exec_ms, resp_ms);
+            std::fflush(stdout);
+        }
+
+        if (g_cfg.inject_faults && !faults_injected && cyc == 10U) {
+            run_p1_security_fault_probes(cyc);
+            faults_injected = true;
+        }
     }
+
+    g_state.sensor_done.store(true);
+    timer_delete(timer_id);
+    ConnectDetach(coid);
+    ChannelDestroy(chid);
     return nullptr;
 }
 
@@ -401,7 +556,9 @@ void* actuator_pulse_rx_thread(void* /*arg*/) {
     while (g_state.running.load()) {
         const int rcvid = MsgReceivePulse(g_state.actuator_chid, &pulse, sizeof(pulse), nullptr);
         if (rcvid < 0) {
-            if (!g_state.running.load()) break;
+            if (!g_state.running.load()) {
+                break;
+            }
             continue;
         }
         if (pulse.code == iaq::kPulseCodeShutdown) {
@@ -412,19 +569,26 @@ void* actuator_pulse_rx_thread(void* /*arg*/) {
         }
 
         const std::uint8_t new_sensor_state = static_cast<std::uint8_t>(pulse.value.sival_int);
-        const std::uint64_t t_start = ClockCycles();
+        const std::uint64_t t_start         = ClockCycles();
 
         // [DIAGRAM: Protected Alert State | pthread_mutex_lock()]
         pthread_mutex_lock(&g_state.alert_mutex);
 
-        // Baseline Stage 3 (CP2a): invert lock order (alert_mutex -> ring_mutex) to trigger deadlock.
+        // Baseline-only CP2a fault injection (Cai & Chan, 2012): intentionally invert
+        // lock acquisition order (alert_mutex -> ring_mutex) in Stage 3 to demonstrate
+        // circular-wait deadlock. Resolution never acquires ring_mutex inside alert_mutex.
         if (g_cfg.mode == iaq::RunMode::Baseline && g_state.current_cycle.load() >= 91U) {
-            g_state.act_attempting_deadlock.store(true);
-            std::printf("[P1-ACTUATOR] [BASELINE_DEADLOCK] Holding alert_mutex -> waiting for ring_mutex...\n");
+            g_state.act_holding_alert.store(true, std::memory_order_release);
+            std::printf("[P1-ACTUATOR] [BASELINE_DEADLOCK] Holding alert_mutex -> sleeping 200ms before ring_mutex...\n");
             std::fflush(stdout);
-            iaq::busy_wait_ms(6.0);
+            struct timespec dl_sleep {};
+            dl_sleep.tv_sec  = 0;
+            dl_sleep.tv_nsec = 200000000L; // Yield CPU 0 (> 150 ms Watchdog period) so Watchdog wakes and acquires ring_mutex.
+            nanosleep(&dl_sleep, nullptr);
+            g_state.act_attempting_deadlock.store(true);
             pthread_mutex_lock(&g_state.ring_mutex); // Circular wait with Watchdog.
             pthread_mutex_unlock(&g_state.ring_mutex);
+            g_state.act_holding_alert.store(false, std::memory_order_release);
         }
 
         g_state.sensor_state    = new_sensor_state;
@@ -441,12 +605,15 @@ void* actuator_pulse_rx_thread(void* /*arg*/) {
 
 // ============================================================================
 // [DIAGRAM: Process 1 - actuator_ctrl | pthread_cond_wait() -> Actuator Execution]
-// Drives Fresh-Air Dampers, Exhaust Fans, and Local Alarm, then logs WCET.
+// Drives Fresh-Air Dampers, Exhaust Fans, and Local Alarm, then logs WCET & Resp.
 // ============================================================================
 void* actuator_executor_thread(void* /*arg*/) {
     iaq::pin_thread_to_cpu0();
     iaq::set_thread_rt_priority(pthread_self(), SCHED_FIFO, iaq::kPrioActuatorWatchdog,
                                 "p1_act_exec", "[P1-ACTUATOR]");
+
+    clockid_t cpu_clk {};
+    const bool has_cpu_clk = (pthread_getcpuclockid(pthread_self(), &cpu_clk) == 0);
 
     while (g_state.running.load()) {
         pthread_mutex_lock(&g_state.alert_mutex);
@@ -458,6 +625,7 @@ void* actuator_executor_thread(void* /*arg*/) {
             break;
         }
 
+        const double cpu_start_ms    = has_cpu_clk ? iaq::thread_cpu_ms(cpu_clk) : 0.0;
         const std::uint8_t eff_state = g_state.effective_state;
         const bool fault             = g_state.sensor_fault;
         const std::uint64_t t_trig   = g_state.trigger_cycles;
@@ -467,6 +635,7 @@ void* actuator_executor_thread(void* /*arg*/) {
         // Simulate deterministic actuator I/O update within C=3 ms budget.
         iaq::busy_wait_ms(0.25);
         const double resp_ms = iaq::cycles_to_ms(ClockCycles() - t_trig);
+        const double exec_ms = has_cpu_clk ? (iaq::thread_cpu_ms(cpu_clk) - cpu_start_ms) : resp_ms;
         const bool missed    = (resp_ms > iaq::kHardActuatorDeadMs);
         const char* badge    = missed ? "[DEADLINE MISSED!]" : "[PASS]";
 
@@ -487,14 +656,14 @@ void* actuator_executor_thread(void* /*arg*/) {
 
         iaq::safe_trace_log(2, missed ? "ACTUATOR_MISS" : "ACTUATOR_OK");
         record_wcet_metric("actuator_ctrl", g_state.current_cycle.load(),
-                           resp_ms, iaq::kHardActuatorDeadMs, true, false, eff_state, fault);
+                           resp_ms, iaq::kHardActuatorDeadMs, true, false, eff_state, fault, exec_ms);
     }
     return nullptr;
 }
 
 // ============================================================================
 // [DIAGRAM: Process 1 - Watchdog (P=40, SCHED_FIFO) | 150ms Trigger]
-// Checks Ring-Buffer integrity & liveness (SensorNotWorking) every 150 ms.
+// Checks Ring-Buffer integrity & both SensorNotWorking liveness rules every 150 ms.
 // ============================================================================
 void* watchdog_thread(void* /*arg*/) {
     iaq::pin_thread_to_cpu0();
@@ -510,25 +679,31 @@ void* watchdog_thread(void* /*arg*/) {
     timer_t timer_id {};
     timer_create(CLOCK_MONOTONIC, &sev, &timer_id);
 
+    // Offset +2.5 ms after every 3rd 50 ms sensor_node tick so Watchdog genuinely
+    // contends with sensor_node's 5.5 ms Ring-Buffer write/critical-section window.
     struct itimerspec its {};
-    its.it_value            = ns_to_timespec(g_state.timer_origin_ns + 151000000ULL); // +1 ms after 3rd sensor tick
+    its.it_value            = iaq::ns_to_timespec(g_state.timer_origin_ns + 152500000ULL);
     its.it_interval.tv_sec  = 0;
     its.it_interval.tv_nsec = 150000000L;
     timer_settime(timer_id, TIMER_ABSTIME, &its, nullptr);
 
     iaq::IaqSensorRecord prev_checked {};
-    bool have_prev   = false;
-    bool prev_fault  = false;
+    bool have_prev        = false;
+    bool prev_fault       = false;
     bool first_ok_printed = false;
 
     struct _pulse pulse {};
     while (g_state.running.load() && !g_state.sensor_done.load()) {
         const int rcvid = MsgReceivePulse(chid, &pulse, sizeof(pulse), nullptr);
+        if (!g_state.running.load() || g_state.sensor_done.load()) {
+            break;
+        }
         if (rcvid < 0 || pulse.code != iaq::kPulseCodeTimerTick) {
             continue;
         }
 
         const std::uint64_t t_wake = ClockCycles();
+        const std::uint64_t now_ns = iaq::monotonic_now_ns();
         const std::uint32_t cyc    = g_state.current_cycle.load();
         const bool bypass_ring_lock =
             (g_cfg.mode == iaq::RunMode::Baseline && cyc >= 1U && cyc <= 40U);
@@ -538,16 +713,18 @@ void* watchdog_thread(void* /*arg*/) {
             pthread_mutex_lock(&g_state.ring_mutex);
         }
 
-        // Baseline Stage 3 (CP2a): hold ring_mutex and acquire alert_mutex (deadlock with actuator_rx).
+        // Baseline Stage 3 (CP2a): hold ring_mutex and acquire alert_mutex (deadlock with actuator_pulse_rx).
         if (g_cfg.mode == iaq::RunMode::Baseline && cyc >= 91U) {
-            g_state.wd_attempting_deadlock.store(true);
-            std::printf("[P1-WATCHDOG] [BASELINE_DEADLOCK] Holding ring_mutex -> waiting for alert_mutex...\n");
-            std::fflush(stdout);
-            iaq::busy_wait_ms(6.0);
+            if (g_state.act_holding_alert.load(std::memory_order_acquire)) {
+                g_state.wd_attempting_deadlock.store(true);
+                std::printf("[P1-WATCHDOG] [BASELINE_DEADLOCK] Holding ring_mutex -> waiting for alert_mutex...\n");
+                std::fflush(stdout);
+            }
             pthread_mutex_lock(&g_state.alert_mutex);
             pthread_mutex_unlock(&g_state.alert_mutex);
         }
 
+        std::atomic_thread_fence(std::memory_order_acquire);
         const bool has_data = g_state.ring_has_data;
         const iaq::IaqSensorRecord latest =
             has_data ? g_state.ring_buffer[g_state.ring_head] : iaq::IaqSensorRecord{};
@@ -563,23 +740,36 @@ void* watchdog_thread(void* /*arg*/) {
         // Check for CP1a unsynchronized Ring-Buffer torn read.
         if (latest.magic != iaq::kRecordMagicValid) {
             const double resp_ms = iaq::cycles_to_ms(ClockCycles() - t_wake);
+            pthread_mutex_lock(&g_state.alert_mutex);
+            const std::uint8_t eff_state = g_state.effective_state;
+            const bool fault             = g_state.sensor_fault;
+            pthread_mutex_unlock(&g_state.alert_mutex);
             std::printf("[P1-WATCHDOG] t=%6.1fms | [DATA RACE DETECTED] Torn/corrupted Ring-Buffer read! magic=0x%08X\n",
                         elapsed_ms(), latest.magic);
             std::fflush(stdout);
             record_wcet_metric("watchdog", cyc, resp_ms, iaq::kHardActuatorDeadMs,
-                               true, true, g_state.effective_state, g_state.sensor_fault);
+                               true, true, eff_state, fault);
             continue;
         }
 
         // [DIAGRAM: Watchdog | (2) Update New Data -> Fault? (SensorNotWorking)]
+        // Rule 1: Equal 6-axis measurements across consecutive checks.
+        // Rule 2: Stale / no-new-measurement timeout (seq_num unchanged or timestamp > 300 ms old).
         bool is_frozen = false;
-        if (have_prev && latest.seq_num != prev_checked.seq_num) {
-            if (latest.temp_c == prev_checked.temp_c &&
-                latest.co2_ppm == prev_checked.co2_ppm &&
-                latest.tvoc_mg_m3 == prev_checked.tvoc_mg_m3 &&
-                latest.pm25_ug_m3 == prev_checked.pm25_ug_m3) {
-                is_frozen = true;
-            }
+        if (have_prev) {
+            const bool equal_readings =
+                (latest.seq_num != prev_checked.seq_num &&
+                 latest.temp_c == prev_checked.temp_c &&
+                 latest.humidity_pct == prev_checked.humidity_pct &&
+                 latest.co2_ppm == prev_checked.co2_ppm &&
+                 latest.tvoc_mg_m3 == prev_checked.tvoc_mg_m3 &&
+                 latest.pm25_ug_m3 == prev_checked.pm25_ug_m3 &&
+                 latest.pm10_ug_m3 == prev_checked.pm10_ug_m3);
+            const bool stale_timeout =
+                (latest.seq_num == prev_checked.seq_num) ||
+                (now_ns > latest.timestamp_ns &&
+                 (now_ns - latest.timestamp_ns) > iaq::kWatchdogStaleTimeoutNs);
+            is_frozen = (equal_readings || stale_timeout);
         }
         prev_checked = latest;
         have_prev    = true;
@@ -588,7 +778,9 @@ void* watchdog_thread(void* /*arg*/) {
         pthread_mutex_lock(&g_state.alert_mutex);
         g_state.sensor_fault    = is_frozen;
         g_state.effective_state = is_frozen ? 2U : g_state.sensor_state;
-        const bool fault_changed = (is_frozen != prev_fault);
+        g_state.watchdog_fault_flag.store(is_frozen, std::memory_order_release);
+        const std::uint8_t eff_state = g_state.effective_state;
+        const bool fault_changed     = (is_frozen != prev_fault);
         if (fault_changed) {
             g_state.pending_action = true;
             g_state.trigger_cycles = t_wake;
@@ -618,7 +810,7 @@ void* watchdog_thread(void* /*arg*/) {
         prev_fault = is_frozen;
         iaq::safe_trace_log(3, missed ? "WD_MISS" : "WD_OK");
         record_wcet_metric("watchdog", cyc, resp_ms, iaq::kHardActuatorDeadMs,
-                           true, false, g_state.effective_state, is_frozen);
+                           true, false, eff_state, is_frozen);
     }
 
     timer_delete(timer_id);
@@ -628,176 +820,61 @@ void* watchdog_thread(void* /*arg*/) {
 }
 
 // ============================================================================
-// [DIAGRAM: Process 1 - sensor_node (P=30, SCHED_FIFO) | 50ms Trigger]
-// Samples simulated sensors, filters, updates Ring-Buffer, evaluates CEP rules,
-// sends MsgSendPulse() on state flip, and sends MsgSend() telemetry to P2.
+// [DIAGRAM: SIL Stress & Deadlock Observer]
+// CPU-load stress thread (P=35) and Baseline Stage 3 mutex-deadlock verifier.
 // ============================================================================
-void* sensor_node_thread(void* /*arg*/) {
+void* cpu_stress_thread(void* /*arg*/) {
     iaq::pin_thread_to_cpu0();
-    iaq::set_thread_rt_priority(pthread_self(), SCHED_FIFO, iaq::kPrioSensorNode,
-                                "p1_sensor", "[P1-SENSOR]");
+    iaq::set_thread_rt_priority(pthread_self(), SCHED_FIFO, iaq::kPrioCpuStress,
+                                "p1_stress", "[P1-STRESS]");
+    std::printf("[P1-STRESS]   Started CPU stress thread (P=%d, SCHED_FIFO) on CPU 0.\n",
+                iaq::kPrioCpuStress);
+    std::fflush(stdout);
 
-    const int chid = ChannelCreate(0);
-    const int coid = ConnectAttach(0, 0, chid, _NTO_SIDE_CHANNEL, 0);
-
-    struct sigevent sev {};
-    SIGEV_PULSE_INIT(&sev, coid, iaq::kPrioSensorNode, iaq::kPulseCodeTimerTick, 0);
-
-    timer_t timer_id {};
-    timer_create(CLOCK_MONOTONIC, &sev, &timer_id);
-
-    clockid_t cpu_clk {};
-    const bool has_cpu_clk = (pthread_getcpuclockid(pthread_self(), &cpu_clk) == 0);
-
-    struct itimerspec its {};
-    its.it_value            = ns_to_timespec(g_state.timer_origin_ns + 50000000ULL);
-    its.it_interval.tv_sec  = 0;
-    its.it_interval.tv_nsec = 50000000L;
-    timer_settime(timer_id, TIMER_ABSTIME, &its, nullptr);
-
-    ContextFilter filter;
-    std::uint8_t last_sent_state = 0U;
-    bool stage1_banner = false;
-    bool stage2_banner = false;
-    bool stage3_banner = false;
-    bool freeze_banner = false;
-    bool faults_injected = false;
-
-    struct _pulse pulse {};
-    for (std::uint32_t cyc = 1U; cyc <= g_cfg.max_cycles && g_state.running.load(); ++cyc) {
-        const int rcvid = MsgReceivePulse(chid, &pulse, sizeof(pulse), nullptr);
-        if (rcvid < 0 || pulse.code != iaq::kPulseCodeTimerTick) {
-            --cyc;
-            continue;
-        }
-
-        const std::uint64_t t_start = ClockCycles();
-        const double cpu_start_ms = has_cpu_clk ? thread_cpu_ms(cpu_clk) : 0.0;
-        g_state.current_cycle.store(cyc);
-
-        // Print Baseline stage transitions and activate Stage 2 stress dynamically.
-        if (g_cfg.mode == iaq::RunMode::Baseline) {
-            if (cyc == 1U && !stage1_banner) {
-                std::printf("--- [STAGE 1: Cycles 1-40] CP1a Unsynchronized Ring-Buffer Data Race ---\n");
-                stage1_banner = true;
-            } else if (cyc == 41U && !stage2_banner) {
-                std::printf("--- [STAGE 2: Cycles 41-90] CP1b Priority Inversion (P=35) + CP2b IPC Blocking ---\n");
-                g_state.stress_active.store(true);
-                stage2_banner = true;
-            } else if (cyc == 91U && !stage3_banner) {
-                std::printf("--- [STAGE 3: Cycles 91-120] CP2a Nested-Lock Circular Deadlock ---\n");
-                g_state.stress_active.store(false);
-                stage3_banner = true;
-            }
-        } else if (cyc == 71U && !freeze_banner) {
-            std::printf("[P1-SENSOR]   t=%6.1fms | #%03u [SIM] Injecting frozen sensor stream (SensorNotWorking test)...\n",
-                        elapsed_ms(), cyc);
-            freeze_banner = true;
-        }
-
-        // [DIAGRAM: Simulated Sensors -> Noise / Context Aware Filtering]
-        const bool freeze_active = (g_cfg.mode == iaq::RunMode::Resolution && cyc >= 71U && cyc <= 86U);
-        const iaq::IaqSensorRecord raw = generate_simulated_sample(cyc);
-        iaq::IaqSensorRecord filtered  = filter.apply(raw, freeze_active);
-
-        // [DIAGRAM: (2) Pass Data -> Threshold Evaluation -> Compare last_sent_state]
-        filtered.sensor_state = iaq::evaluate_iaq_cep_state(filtered);
-        filtered.sensor_fault = freeze_active ? 1U : 0U;
-
-        const bool bypass_ring_lock = (g_cfg.mode == iaq::RunMode::Baseline && cyc <= 40U);
-        const bool hold_ring_ipc    = (g_cfg.mode == iaq::RunMode::Baseline && cyc >= 41U && cyc <= 90U);
-
-        // [DIAGRAM: (1) Write Data -> Ring-Buffer (Shared)]
-        if (bypass_ring_lock) {
-            // Deliberate non-atomic write window to expose CP1a torn reads to P=40 Watchdog.
-            const std::size_t next_slot = (g_state.ring_head + 1U) % kRingCapacity;
-            g_state.ring_buffer[next_slot]       = filtered;
-            g_state.ring_buffer[next_slot].magic = iaq::kRecordMagicTorn;
-            g_state.ring_head                    = next_slot;
-            g_state.ring_has_data                = true;
-            iaq::busy_wait_ms(4.0);
-            g_state.ring_buffer[next_slot].magic = iaq::kRecordMagicValid;
-        } else {
-            pthread_mutex_lock(&g_state.ring_mutex);
-            const std::size_t next_slot = (g_state.ring_head + 1U) % kRingCapacity;
-            g_state.ring_buffer[next_slot] = filtered;
-            g_state.ring_head              = next_slot;
-            g_state.ring_has_data          = true;
-
-            // Keep critical section ~2 ms in Resolution/Baseline Stage 2 so P=35 preemption is observable.
-            iaq::busy_wait_ms(2.0);
-            if (!hold_ring_ipc) {
-                pthread_mutex_unlock(&g_state.ring_mutex);
-            }
-        }
-
-        // [DIAGRAM: If State Flip -> MsgSendPulse() Anomaly Interrupts (Pass Status)]
-        const bool force_stage3_flip = (g_cfg.mode == iaq::RunMode::Baseline && cyc == 91U);
-        if (filtered.sensor_state != last_sent_state || force_stage3_flip) {
-            last_sent_state = filtered.sensor_state;
-            MsgSendPulse(g_state.actuator_self_coid, iaq::kPrioActuatorWatchdog,
-                         iaq::kPulseCodeStateChange, static_cast<int>(filtered.sensor_state));
-        }
-
-        // [DIAGRAM: (5) MsgSend() with CRC-32 & Token & seq_num -> Process 2]
-        if (g_state.broker_coid >= 0) {
-            iaq::IaqIpcMessage msg {};
-            msg.hdr.msg_type      = iaq::IaqMsgType::Telemetry;
-            msg.hdr.session_token = iaq::kValidSessionToken;
-            msg.hdr.seq_num       = filtered.seq_num;
-            msg.payload.record    = filtered;
-            msg.hdr.crc32         = iaq::compute_crc32(&msg.payload.record, sizeof(msg.payload.record));
-            (void)MsgSend(g_state.broker_coid, &msg, sizeof(msg), nullptr, 0);
-        }
-
-        if (hold_ring_ipc) {
-            pthread_mutex_unlock(&g_state.ring_mutex);
-        }
-
-        const double resp_ms = iaq::cycles_to_ms(ClockCycles() - t_start);
-        const double exec_ms = has_cpu_clk ? (thread_cpu_ms(cpu_clk) - cpu_start_ms) : resp_ms;
-        iaq::safe_trace_log(1, "SENSOR_CYCLE");
-        record_wcet_metric("sensor_node", cyc, resp_ms, iaq::kSensorPeriodMs,
-                           false, false, filtered.sensor_state, freeze_active, exec_ms);
-
-        if (cyc == 1U || cyc == 21U || cyc == 41U || cyc == 87U) {
-            std::printf("[P1-SENSOR]   t=%6.1fms | #%03u T=%.1fC H=%.0f%% CO2=%.0f TVOC=%.2f PM2.5=%.1f PM10=%.1f -> State %u (%s) (C=%.2fms, R=%.2fms)\n",
-                        elapsed_ms(), cyc,
-                        filtered.temp_c, filtered.humidity_pct, filtered.co2_ppm,
-                        filtered.tvoc_mg_m3, filtered.pm25_ug_m3, filtered.pm10_ug_m3,
-                        static_cast<unsigned>(filtered.sensor_state),
-                        iaq::state_to_label(filtered.sensor_state),
-                        exec_ms, resp_ms);
-            std::fflush(stdout);
-        }
-
-        if (g_cfg.inject_faults && !faults_injected && cyc == 10U) {
-            run_p1_security_fault_probes(cyc);
-            faults_injected = true;
-        }
-
-        // In Baseline Stage 3, once both threads enter circular deadlock, observe 1.5s then conclude.
-        if (g_cfg.mode == iaq::RunMode::Baseline && cyc >= 91U &&
-            g_state.wd_attempting_deadlock.load() && g_state.act_attempting_deadlock.load()) {
-            struct timespec obs {};
-            obs.tv_sec  = 1;
-            obs.tv_nsec = 500000000L; // 1.5 s observation window for pidin / .kev capture.
-            nanosleep(&obs, nullptr);
-            g_state.deadlock_confirmed.store(true);
-            pthread_mutex_lock(&g_state.stats_mutex);
-            g_state.deadlock_events++;
-            pthread_mutex_unlock(&g_state.stats_mutex);
-            std::printf("[P1-SUPERVISOR] [DEADLOCK CONFIRMED] Watchdog & actuator_ctrl stalled in MUTEX deadlock for 1500.0ms!\n");
-            std::fflush(stdout);
+    std::uint64_t next_wake_ns = g_state.timer_origin_ns + 1500000ULL;
+    while (g_state.running.load() && !g_state.sensor_done.load()) {
+        const struct timespec wake_ts = iaq::ns_to_timespec(next_wake_ns);
+        (void)clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &wake_ts, nullptr);
+        next_wake_ns += 37500000ULL; // 37.5 ms fixed period (12 ms busy / 25.5 ms rest; 150 ms / 4 = 37.5 ms)
+        if (!g_state.running.load() || g_state.sensor_done.load()) {
             break;
         }
+        if (g_state.stress_active.load()) {
+            iaq::busy_wait_ms(12.0);
+        }
+    }
+    return nullptr;
+}
+
+bool observe_and_confirm_deadlock() {
+    struct timespec obs {};
+    obs.tv_sec  = 1;
+    obs.tv_nsec = 500000000L; // 1.5 s observation window for pidin / .kev capture.
+    nanosleep(&obs, nullptr);
+
+    const int rc_ring  = pthread_mutex_trylock(&g_state.ring_mutex);
+    const int rc_alert = pthread_mutex_trylock(&g_state.alert_mutex);
+
+    if (rc_ring == EBUSY && rc_alert == EBUSY) {
+        g_state.deadlock_confirmed.store(true);
+        pthread_mutex_lock(&g_state.stats_mutex);
+        g_state.deadlock_events++;
+        pthread_mutex_unlock(&g_state.stats_mutex);
+        std::printf("[P1-SUPERVISOR] [DEADLOCK CONFIRMED] Watchdog & actuator_ctrl stalled in MUTEX deadlock for 1500.0ms!\n");
+        std::fflush(stdout);
+        return true;
     }
 
-    g_state.sensor_done.store(true);
-    timer_delete(timer_id);
-    ConnectDetach(coid);
-    ChannelDestroy(chid);
-    return nullptr;
+    if (rc_ring == 0) {
+        pthread_mutex_unlock(&g_state.ring_mutex);
+    }
+    if (rc_alert == 0) {
+        pthread_mutex_unlock(&g_state.alert_mutex);
+    }
+    std::printf("[P1-SUPERVISOR] [WARN] Deadlock observation window elapsed without both mutexes remaining EBUSY (ring=%d, alert=%d).\n",
+                rc_ring, rc_alert);
+    std::fflush(stdout);
+    return false;
 }
 
 } // namespace
@@ -829,7 +906,7 @@ int main(int argc, char* argv[]) {
         std::printf(" Stress Thread (P=35): ENABLED | Cycles: %u | CSV: %s\n",
                     g_cfg.max_cycles, g_cfg.csv_path.c_str());
     } else {
-        std::printf(" Mode: BASELINE (3-Stage Fault Suite: Race -> PI+IPC Block -> Deadlock)\n");
+        std::printf(" Mode: BASELINE (Fault Suite: Race -> PI -> IPC Block -> Deadlock)\n");
         std::printf(" Stress Thread (P=35): STAGED | Cycles: %u | CSV: %s\n",
                     g_cfg.max_cycles, g_cfg.csv_path.c_str());
     }
@@ -870,11 +947,32 @@ int main(int argc, char* argv[]) {
     pthread_create(&tid_stress,   nullptr, cpu_stress_thread,        nullptr);
     pthread_create(&tid_sensor,   nullptr, sensor_node_thread,       nullptr);
 
-    // Wait for sensor_node to finish its 120-cycle run (or deadlock observation).
-    pthread_join(tid_sensor, nullptr);
-    g_state.running.store(false);
+    // Supervise sensor_node completion or Baseline Stage 3 circular deadlock.
+    struct timespec poll_ts {};
+    poll_ts.tv_sec  = 0;
+    poll_ts.tv_nsec = 20000000L; // 20 ms
+    while (g_state.running.load() && !g_state.sensor_done.load()) {
+        if (g_cfg.mode == iaq::RunMode::Baseline &&
+            g_state.current_cycle.load() >= 91U &&
+            g_state.wd_attempting_deadlock.load() &&
+            g_state.act_attempting_deadlock.load()) {
+            if (observe_and_confirm_deadlock()) {
+                break;
+            }
+        }
+        nanosleep(&poll_ts, nullptr);
+    }
 
-    // [MAIN STEP 5 | DIAGRAM: If Shut Down -> name_close()] Wake blocked threads and print summary.
+    g_state.running.store(false);
+    if (!g_state.deadlock_confirmed.load()) {
+        pthread_join(tid_sensor, nullptr);
+    } else {
+        // In Baseline Stage 3 deadlock, sensor_node may be blocked on ring_mutex while
+        // Watchdog holds ring_mutex and actuator_ctrl holds alert_mutex.
+        pthread_detach(tid_sensor);
+    }
+
+    // [MAIN STEP 5 | DIAGRAM: If Shut Down -> name_close()] Wake non-deadlocked threads and print summary.
     if (!g_state.deadlock_confirmed.load()) {
         pthread_mutex_lock(&g_state.alert_mutex);
         pthread_cond_broadcast(&g_state.alert_cond);
@@ -893,10 +991,16 @@ int main(int argc, char* argv[]) {
 
     std::printf("\n===================== PROCESS 1 TIMING SUMMARY =====================\n");
     std::printf(" Mode                   : %s\n", iaq::mode_to_string(g_cfg.mode));
-    std::printf(" Max sensor_node WCET   : %.2f ms (CPU Exec Budget: 8.0 ms)\n", g_state.max_sensor_exec_ms);
-    std::printf(" Max sensor_node Resp.  : %.2f ms (Deadline: 50.0 ms, incl. P=35 preemption)\n", g_state.max_sensor_resp_ms);
-    std::printf(" Max actuator_ctrl WCET : %.2f ms (Budget: 3.0 ms, Deadline: 10.0 ms)\n", g_state.max_actuator_wcet_ms);
-    std::printf(" Max Watchdog Response  : %.2f ms (Deadline: 10.0 ms)\n", g_state.max_watchdog_resp_ms);
+    std::printf(" Max sensor_node WCET   : %.2f ms (CPU Exec Budget: %.1f ms)\n",
+                g_state.max_sensor_exec_ms, iaq::kSensorBudgetMs);
+    std::printf(" Max sensor_node Resp.  : %.2f ms (Deadline: %.1f ms, incl. P=35 preemption)\n",
+                g_state.max_sensor_resp_ms, iaq::kSensorPeriodMs);
+    std::printf(" Max actuator_ctrl WCET : %.2f ms (CPU Exec Budget: %.1f ms)\n",
+                g_state.max_actuator_exec_ms, iaq::kActuatorBudgetMs);
+    std::printf(" Max actuator_ctrl Resp.: %.2f ms (Deadline: %.1f ms)\n",
+                g_state.max_actuator_resp_ms, iaq::kHardActuatorDeadMs);
+    std::printf(" Max Watchdog Response  : %.2f ms (Deadline: %.1f ms)\n",
+                g_state.max_watchdog_resp_ms, iaq::kHardActuatorDeadMs);
     std::printf(" Actuator Triggers      : %u\n", g_state.actuator_triggers);
     std::printf(" Hard Deadline Misses   : %u\n", g_state.hard_misses);
     std::printf(" Data Race Torn Reads   : %u\n", g_state.torn_reads);
