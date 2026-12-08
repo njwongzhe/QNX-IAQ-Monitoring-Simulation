@@ -43,8 +43,12 @@ struct DataAccumulator {
         sum_tvoc += static_cast<double>(r.tvoc_mg_m3);
         sum_pm25 += static_cast<double>(r.pm25_ug_m3);
         sum_pm10 += static_cast<double>(r.pm10_ug_m3);
-        if (r.sensor_state > max_state) max_state = r.sensor_state;
-        if (r.sensor_fault != 0U)       fault_seen = 1U;
+        if (r.sensor_state > max_state) {
+            max_state = r.sensor_state;
+        }
+        if (r.sensor_fault != 0U) {
+            fault_seen = 1U;
+        }
         sample_count++;
     }
 
@@ -127,7 +131,7 @@ bool parse_args(int argc, char* argv[], P3Config& cfg) {
 }
 
 // ============================================================================
-// [DIAGRAM: Host OS / SIL | Fault-Injection Test Harness (P3 Security Probes)]
+// [DIAGRAM: SIL Fault-Injection Harness (P3 Security Probes)]
 // Sends Probe 1 (forged P3 Telemetry) and Probe 2 (invalid session token Fetch).
 // ============================================================================
 void run_p3_security_fault_probes(int broker_coid) {
@@ -135,9 +139,9 @@ void run_p3_security_fault_probes(int broker_coid) {
 
     // Probe 1: Unauthorized PID attempting MSG_TYPE_TELEMETRY.
     iaq::IaqIpcMessage rogue_tel {};
-    rogue_tel.hdr.msg_type      = iaq::IaqMsgType::Telemetry;
-    rogue_tel.hdr.session_token = iaq::kValidSessionToken;
-    rogue_tel.hdr.seq_num       = 9999U;
+    rogue_tel.hdr.msg_type           = iaq::IaqMsgType::Telemetry;
+    rogue_tel.hdr.session_token      = iaq::kValidSessionToken;
+    rogue_tel.hdr.seq_num            = 9999U;
     rogue_tel.payload.record.magic   = iaq::kRecordMagicValid;
     rogue_tel.payload.record.seq_num = 9999U;
     rogue_tel.hdr.crc32 = iaq::compute_crc32(&rogue_tel.payload.record,
@@ -176,9 +180,12 @@ int main(int argc, char* argv[]) {
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
 
-    // [MAIN STEP 2 | DIAGRAM: Process 3 (P=10, SCHED_RR)] Configure real-time scheduling.
+    // [MAIN STEP 2 | DIAGRAM: Process 3 (P=10, SCHED_RR)] Pin to CPU 0 & configure RT scheduling.
+    iaq::pin_thread_to_cpu0();
     iaq::set_thread_rt_priority(pthread_self(), SCHED_RR, iaq::kPrioTelemetryClient,
                                 "p3_client", "[P3-CLIENT]");
+    clockid_t cpu_clk {};
+    const bool has_cpu_clk = (pthread_getcpuclockid(pthread_self(), &cpu_clk) == 0);
 
     // [MAIN STEP 3 | DIAGRAM: Process 3 | name_open()] Connect to "iaq_security_broker".
     const int broker_coid = name_open(iaq::kBrokerChannelName, 0);
@@ -257,14 +264,16 @@ int main(int argc, char* argv[]) {
     DataAccumulator acc;
     std::uint32_t batch_id        = 0U;
     std::uint32_t total_samples   = 0U;
-    double        max_agg_wcet_ms = 0.0;
-    std::uint64_t last_batch_ns   = iaq::monotonic_now_ns();
+    double        max_agg_exec_ms = 0.0;
+    std::uint64_t last_batch_ns   = 0ULL;
 
     struct _pulse pulse {};
     while (g_running.load()) {
         const int rcvid = MsgReceivePulse(g_pulse_chid, &pulse, sizeof(pulse), nullptr);
         if (rcvid < 0) {
-            if (!g_running.load()) break;
+            if (!g_running.load()) {
+                break;
+            }
             continue;
         }
         if (pulse.code == iaq::kPulseCodeShutdown) {
@@ -292,10 +301,16 @@ int main(int argc, char* argv[]) {
         }
 
         const std::uint64_t t_proc_start = ClockCycles();
+        const double cpu_start_ms        = has_cpu_clk ? iaq::thread_cpu_ms(cpu_clk) : 0.0;
 
         // [DIAGRAM: (2) Pass New Data -> Data Accumulation]
         acc.add(newData);
         total_samples++;
+        if (total_samples == 1U) {
+            // Anchor batch interval on the first real telemetry sample rather than
+            // pre-P1 Launch Group startup wait time.
+            last_batch_ns = iaq::monotonic_now_ns();
+        }
 
         // Print THIS round's individual fetched sample and progress (1/10 .. 10/10), never totals.
         std::printf("[P3-CLIENT] Sample %2u/%u fetched (#%03u) | T=%.1fC H=%.1f%% CO2=%.0fppm TVOC=%.3f PM2.5=%.1f PM10=%.1f State=%u Fault=%u\n",
@@ -319,24 +334,26 @@ int main(int argc, char* argv[]) {
                 udp_sock, json_str.data(), json_str.size(), 0,
                 reinterpret_cast<const struct sockaddr*>(&host_addr), sizeof(host_addr));
 
-            const std::uint64_t now_ns    = iaq::monotonic_now_ns();
-            const double interval_ms      = static_cast<double>(now_ns - last_batch_ns) / 1000000.0;
-            last_batch_ns                 = now_ns;
-            const double wcet_ms          = iaq::cycles_to_ms(ClockCycles() - t_proc_start);
-            if (wcet_ms > max_agg_wcet_ms) {
-                max_agg_wcet_ms = wcet_ms;
+            const std::uint64_t now_ns = iaq::monotonic_now_ns();
+            const double interval_ms   = static_cast<double>(now_ns - last_batch_ns) / 1000000.0;
+            last_batch_ns              = now_ns;
+            const double resp_ms       = iaq::cycles_to_ms(ClockCycles() - t_proc_start);
+            const double exec_ms       = has_cpu_clk ? (iaq::thread_cpu_ms(cpu_clk) - cpu_start_ms) : resp_ms;
+            if (exec_ms > max_agg_exec_ms) {
+                max_agg_exec_ms = exec_ms;
             }
 
             if (sent_bytes < 0) {
-                std::printf("[P3-CLIENT] [ERROR] sendto(%s:%u) failed: %s (Check VirtualBox NAT Adapter 1!)\n",
+                std::printf("[P3-CLIENT] [ERROR] sendto(%s:%u) failed: %s (Check VirtualBox NAT Adapter 2!)\n",
                             cfg.host_ip.c_str(), static_cast<unsigned>(cfg.host_port), std::strerror(errno));
             } else {
-                if (cfg.mode == iaq::RunMode::Baseline && interval_ms > 550.0) {
-                    std::printf("[P3-CLIENT] [WARN] Batch #%u (10/10 aggregated) delayed -> Interval=%.1fms -> UDP %s:%u [SENT]\n",
-                                batch_id, interval_ms, cfg.host_ip.c_str(), static_cast<unsigned>(cfg.host_port));
+                if (interval_ms > 550.0) {
+                    std::printf("[P3-CLIENT] [WARN] Batch #%u (10/10 aggregated) delayed -> Interval=%.1fms -> UDP %s:%u [SENT] (C=%.2fms)\n",
+                                batch_id, interval_ms, cfg.host_ip.c_str(),
+                                static_cast<unsigned>(cfg.host_port), exec_ms);
                 } else {
                     std::printf("[P3-CLIENT] Batch #%u (10/10 aggregated / 500ms) -> UDP %s:%u [SENT] (C=%.2fms)\n",
-                                batch_id, cfg.host_ip.c_str(), static_cast<unsigned>(cfg.host_port), wcet_ms);
+                                batch_id, cfg.host_ip.c_str(), static_cast<unsigned>(cfg.host_port), exec_ms);
                 }
                 std::printf("            Sent Data: Avg T=%.2fC H=%.1f%% CO2=%.1fppm TVOC=%.3fmg/m3 PM2.5=%.2f PM10=%.2f MaxState=%u Fault=%u\n",
                             batch.avg_temp, batch.avg_hum, batch.avg_co2,
@@ -353,7 +370,8 @@ int main(int argc, char* argv[]) {
     std::printf("\n===================== PROCESS 3 CLIENT SUMMARY =====================\n");
     std::printf(" Batches Transmitted    : %u\n", batch_id);
     std::printf(" Samples Aggregated     : %u\n", total_samples);
-    std::printf(" Max Aggregation WCET   : %.2f ms (Budget: 40.0 ms)\n", max_agg_wcet_ms);
+    std::printf(" Max Aggregation WCET   : %.2f ms (CPU Exec Budget: %.1f ms)\n",
+                max_agg_exec_ms, iaq::kClientBudgetMs);
     std::printf("====================================================================\n");
     std::printf("[P3-CLIENT]   Shutting down -> close(udp_sock) & name_close() complete.\n");
     std::fflush(stdout);

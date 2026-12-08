@@ -13,9 +13,11 @@
 #include <cstdlib>
 
 // ============================================================================
-// [DIAGRAM: Host OS (10.0.2.2) | Dashboard / GenAI Script]
+// [DIAGRAM: Host OS (10.0.2.2) | Dashboard / Rule-Based GenAI SDG Simulator]
 // Windows 10/11 C++17 Winsock2 UDP receiver listening on 0.0.0.0:9000 for
 // 10-sample aggregated JSON telemetry from QNX Process 3 via VirtualBox NAT.
+// Note: Advisory generation is a deterministic rule-based simulator (no external
+// LLM API is called) so host-side evaluation remains offline and reproducible.
 // ============================================================================
 
 namespace {
@@ -69,7 +71,7 @@ bool parse_batch_json(const std::string& json, iaq::IaqAggregatedBatch& b) {
 
 // ============================================================================
 // [DIAGRAM: Host OS (10.0.2.2) | Dashboard / GenAI Script -> SDG Advisories]
-// Generates deterministic UN SDG 4 / SDG 11 / SDG 13 ventilation advisories.
+// Deterministic rule-based SDG 4 / SDG 11 / SDG 13 advisory simulator.
 // ============================================================================
 void print_genai_sdg_advisory(const iaq::IaqAggregatedBatch& b) {
     if (b.sensor_fault != 0U) {
@@ -144,7 +146,7 @@ int main(int argc, char* argv[]) {
     }
 
     std::printf("=================================================================\n");
-    std::printf(" Windows Host IAQ Dashboard & C++17 GenAI Advisor Listening\n");
+    std::printf(" Windows Host IAQ Dashboard & Rule-Based GenAI SDG Simulator\n");
     std::printf(" Bind: 0.0.0.0:%u (UDP) | Waiting for QNX Process 3 (10.0.2.2)...\n",
                 static_cast<unsigned>(port));
     std::printf("=================================================================\n");
@@ -161,14 +163,17 @@ int main(int argc, char* argv[]) {
         const int n = recvfrom(g_listen_sock, rx_buf, static_cast<int>(sizeof(rx_buf) - 1U), 0,
                                reinterpret_cast<struct sockaddr*>(&src_addr), &src_len);
         if (n <= 0) {
-            if (!g_running.load()) break;
+            if (!g_running.load()) {
+                break;
+            }
             continue;
         }
         rx_buf[n] = '\0';
 
         const auto now = std::chrono::steady_clock::now();
-        double interval_ms = 500.0;
-        if (has_prev_rx) {
+        double interval_ms = 0.0;
+        const bool have_interval = has_prev_rx;
+        if (have_interval) {
             interval_ms = std::chrono::duration<double, std::milli>(now - prev_rx).count();
         }
         prev_rx     = now;
@@ -182,15 +187,20 @@ int main(int argc, char* argv[]) {
             continue;
         }
 
-        if (interval_ms > 550.0) {
+        if (have_interval && interval_ms > 550.0) {
             std::printf("[HOST-DASH] [WARN] Batch #%u (Interval: %.1f ms > 500ms budget) | MaxState=%u | Fault=%u\n",
                         batch.batch_id, interval_ms,
                         static_cast<unsigned>(batch.max_state),
                         static_cast<unsigned>(batch.sensor_fault));
         }
 
-        std::printf("[HOST-DASH] Batch #%u (Interval: %.1f ms) | Raw JSON: %s\n",
-                    batch.batch_id, interval_ms, raw_json.c_str());
+        if (have_interval) {
+            std::printf("[HOST-DASH] Batch #%u (Interval: %.1f ms) | Raw JSON: %s\n",
+                        batch.batch_id, interval_ms, raw_json.c_str());
+        } else {
+            std::printf("[HOST-DASH] Batch #%u (Interval: N/A - first batch) | Raw JSON: %s\n",
+                        batch.batch_id, raw_json.c_str());
+        }
         std::printf("            Avg: T=%.1fC | H=%.0f%% | CO2=%.0fppm | TVOC=%.2f | PM2.5=%.1f | PM10=%.1f | MaxState=%u | Fault=%u\n",
                     batch.avg_temp, batch.avg_hum, batch.avg_co2,
                     batch.avg_tvoc, batch.avg_pm25, batch.avg_pm10,
